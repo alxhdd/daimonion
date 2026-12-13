@@ -1,0 +1,38 @@
+{
+  "public_name": "Daimonion",
+  "kicker": "Because explaining yourself to every new AI tool from scratch gets old by the second one.",
+  "url": "https://daimonion.dev",
+  "description": "Your command center for every AI tool. Frictionless. Entirely yours. Work in Claude Code, Codex or Grok, or all three at once: what one learns, they all know.",
+  "skip": false,
+  "portfolio": true,
+  "card_type": "featured",
+  "tech": [
+    "Python",
+    "Postgres",
+    "Docker",
+    "MCP",
+    "Next.js",
+    "Astro"
+  ],
+  "detail_description": [
+    "Claude Code, Codex and Grok bring the best models and no idea who you are. Daimonion is the command center they all plug into. It runs on your own server, so every tool shares one memory, follows one set of rules and speaks with one character. Work in one, or in all three at once, and what one learns, they all know.",
+    "It costs you nothing to use. There are no commands to run and no context to paste. A small host adapter per tool installs hooks that hand over each session as it happens, and the next session is briefed before you type. Between sessions the kernel keeps working: distilling what was said into decisions, facts, preferences, proposals and summaries, sending a morning briefing, and asking when something looks out of date.",
+    "No tool writes to memory directly. Models only propose changes; the kernel's own code checks and applies them, and every memory traces back to the turns it came from. A session can ask to forget something, but only you confirm a deletion, and no model can change a rule.",
+    "It is entirely yours. Everything lives in Postgres on a box you control, with a hard wall between personal and work. The only text that leaves is what goes to the model provider you choose, with names swapped for placeholders first. Point it at a local model and nothing leaves at all.",
+    "v1 is shared memory and rules. v2 teaches the kernel to route work between your assistants."
+  ],
+  "links": [
+    {
+      "label": "how the memory works",
+      "url": "https://daimonion.dev/memory"
+    },
+    {
+      "label": "roadmap",
+      "url": "https://daimonion.dev/releases"
+    },
+    {
+      "label": "github",
+      "url": "https://github.com/alxhdd/daimonion"
+    }
+  ]
+}
