@@ -1,0 +1,36 @@
+# Everything an instance runs. For now that is Postgres; the kernel joins it
+# as a second service once there is a kernel to start.
+#
+#   docker compose up -d
+#
+# Needs DAIMONION_ADMIN_PASSWORD, from the environment or a .env file here.
+
+services:
+  postgres:
+    # Postgres 18 for uuidv7(); this image adds the vector extension, used
+    # later for search by meaning.
+    image: pgvector/pgvector:pg18
+    environment:
+      # The admin role owns every table and runs migrations. The kernel never
+      # connects as it: each namespace gets its own login, made at set-up.
+      POSTGRES_USER: daimonion_admin
+      POSTGRES_PASSWORD: ${DAIMONION_ADMIN_PASSWORD:?set DAIMONION_ADMIN_PASSWORD}
+      # The shared database: tokens and the list of projects. No memory lives
+      # here. Each namespace's database is created beside it at set-up.
+      POSTGRES_DB: daimonion
+    ports:
+      # This machine only. Nothing outside reaches Postgres directly.
+      - "127.0.0.1:${DAIMONION_DB_PORT:-5440}:5432"
+    volumes:
+      # Postgres 18 keeps its data one level down, in a folder named for its
+      # version, so the mount is the parent and not .../data as before.
+      - daimonion-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U daimonion_admin -d daimonion"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  daimonion-data:
