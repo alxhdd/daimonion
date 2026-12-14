@@ -1,0 +1,41 @@
+# The kernel: the one service at the centre of an instance.
+# The host adapter is a separate package beside this one, so that hooks on the
+# owner's machine never have to load any of what is listed here.
+
+[project]
+name = "daimonion"
+version = "0.0.1"
+description = "Your command center for every AI tool. Frictionless. Entirely yours."
+# 3.14 for uuid7 in the standard library: ids can be made before a row is sent.
+requires-python = ">=3.14"
+dependencies = [
+    # The Postgres driver. "binary" ships it ready-built; "pool" keeps a set of
+    # open connections per namespace.
+    "psycopg[binary,pool]>=3.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "pyright>=1.1.380",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# E/F: errors. I: import order. B: likely bugs. UP: newer syntax. SIM: simpler forms.
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
