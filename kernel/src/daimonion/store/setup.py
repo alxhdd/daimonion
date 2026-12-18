@@ -1,4 +1,4 @@
-"""Creating a namespace: its database, its login, the wall around it, and the migrations.
+"""Set-up: each namespace's database, login, wall and migrations, and the store of tokens.
 
 Written from spec/setup.hhhop.
 
@@ -17,6 +17,11 @@ from psycopg.conninfo import make_conninfo
 
 KERNEL_ROLE = "daimonion_kernel"
 DATABASE_PREFIX = "daimonion_"
+TOKENS_LOGIN = "daimonion_tokens"
+
+# A namespace's login is the prefix and its name, so one with any of these names
+# would take over a role of Daimonion's own: the admin, the group or the one above.
+_RESERVED = {"admin", "kernel", "tokens"}
 
 Namespace = NewType("Namespace", str)
 LoginPassword = NewType("LoginPassword", str)
@@ -32,9 +37,20 @@ class InvalidNamespaceName(ValueError):
     def __init__(self, name: str) -> None:
         super().__init__(
             f"{name!r} is not a namespace name: use 1 to 40 lower-case letters, "
-            "digits and underscores, starting with a letter"
+            "digits and underscores, starting with a letter, and none of "
+            + ", ".join(sorted(_RESERVED))
         )
         self.name = name
+
+
+class EmptyPassword(ValueError):
+    def __init__(self, login: str) -> None:
+        super().__init__(f"the password for the login {login} must not be empty")
+        self.login = login
+
+
+class SetupFailed(Exception):
+    """Postgres refused a step part-way. Calling again completes the set-up."""
 
 
 class MigrationFailed(Exception):
@@ -86,6 +102,23 @@ class NamespaceSetup:
     def __init__(self, admin: AdminConnection) -> None:
         self._admin = admin
 
+    def create_token_store(self, password: LoginPassword) -> None:
+        """Make the shared database ready: the tokens table, and a login that can only read it.
+
+        Safe to repeat, like create_namespace.
+        """
+        if not password:
+            raise EmptyPassword(TOKENS_LOGIN)
+        with self._admin.connect() as conn:
+            try:
+                shared = _close_shared_database(conn)
+                _create_login_if_missing(conn, TOKENS_LOGIN)
+                _set_password(conn, TOKENS_LOGIN, password)
+                _let_in(conn, shared, TOKENS_LOGIN)
+            except psycopg.Error as error:
+                raise SetupFailed(str(error).strip()) from error
+            _apply_migrations(conn, "shared")
+
     def create_namespace(self, name: str, password: LoginPassword) -> NamespaceAccess:
         """Create whatever the namespace still lacks, then apply its migrations.
 
@@ -101,19 +134,25 @@ class NamespaceSetup:
         roles on a server that is not Daimonion's own.
         """
         namespace = _namespace(name)
-        if not password:
-            raise ValueError("the login's password must not be empty")
         database = DATABASE_PREFIX + namespace
         login = database
+        if not password:
+            raise EmptyPassword(login)
 
         with self._admin.connect() as conn:
-            _close_shared_database(conn)
-            if not _role_exists(conn, KERNEL_ROLE):
-                conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(KERNEL_ROLE)))
-            _create_login_if_missing(conn, login)
-            _set_password(conn, login, password)
-            _create_database_if_missing(conn, database)
-            _let_in_only(conn, database, login)
+            try:
+                _close_shared_database(conn)
+                if not _role_exists(conn, KERNEL_ROLE):
+                    conn.execute(
+                        sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(KERNEL_ROLE))
+                    )
+                _create_login_if_missing(conn, login, member_of=KERNEL_ROLE)
+                _set_password(conn, login, password)
+                _create_database_if_missing(conn, database)
+                _close(conn, database)
+                _let_in(conn, database, login)
+            except psycopg.Error as error:
+                raise SetupFailed(str(error).strip()) from error
 
         self.migrate(name)
         return NamespaceAccess(namespace, database, login)
@@ -127,48 +166,63 @@ class NamespaceSetup:
         database = DATABASE_PREFIX + _namespace(name)
 
         with self._admin.connect(database) as conn:
-            # Held until this connection closes: a second run started at the
-            # same moment waits here, then finds everything already applied.
-            conn.execute("SELECT pg_advisory_lock(%s)", (_MIGRATION_LOCK,))
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations ("
-                "  name       text        PRIMARY KEY,"
-                "  applied_at timestamptz NOT NULL DEFAULT now()"
-                ")"
-            )
-            done: set[str] = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
+            return _apply_migrations(conn, "namespace")
 
-            applied: list[str] = []
-            for migration in _migrations():
-                if migration.name in done:
-                    continue
-                try:
-                    # The migration and the record of it are one transaction.
-                    # Postgres rolls back table changes too.
-                    with conn.transaction():
-                        conn.execute(migration.read_bytes())
-                        conn.execute(
-                            "INSERT INTO schema_migrations (name) VALUES (%s)", (migration.name,)
-                        )
-                except psycopg.Error as error:
-                    raise MigrationFailed(migration.name) from error
-                applied.append(migration.name)
-            return applied
+
+def _apply_migrations(conn: psycopg.Connection[Any], folder: str) -> list[str]:
+    """Apply the folder's migrations not yet applied to the connected database."""
+    # Held until this connection closes: a second run started at the same
+    # moment waits here, then finds everything already applied.
+    conn.execute("SELECT pg_advisory_lock(%s)", (_MIGRATION_LOCK,))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        "  name       text        PRIMARY KEY,"
+        "  applied_at timestamptz NOT NULL DEFAULT now()"
+        ")"
+    )
+    done: set[str] = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
+
+    applied: list[str] = []
+    for migration in _migrations(folder):
+        if migration.name in done:
+            continue
+        try:
+            # The migration and the record of it are one transaction.
+            # Postgres rolls back table changes too.
+            with conn.transaction():
+                conn.execute(migration.read_bytes())
+                conn.execute("INSERT INTO schema_migrations (name) VALUES (%s)", (migration.name,))
+        except psycopg.Error as error:
+            raise MigrationFailed(migration.name) from error
+        applied.append(migration.name)
+    return applied
 
 
 def _namespace(name: str) -> Namespace:
-    if not _NAMESPACE.fullmatch(name):
+    if not _NAMESPACE.fullmatch(name) or name in _RESERVED:
         raise InvalidNamespaceName(name)
     return Namespace(name)
 
 
-def _close_shared_database(conn: psycopg.Connection[Any]) -> None:
-    # Postgres lets every role connect to every database unless told
-    # otherwise. The admin role owns this one, so it keeps its own way in.
+def _close_shared_database(conn: psycopg.Connection[Any]) -> str:
+    """Close the database the admin connection opens on, and return its name."""
     row = conn.execute("SELECT current_database()").fetchone()
     assert row is not None
+    _close(conn, row[0])
+    return row[0]
+
+
+def _close(conn: psycopg.Connection[Any], database: str) -> None:
+    # Postgres lets every role connect to every database unless told otherwise,
+    # and make temporary tables there. The owner, the admin role, keeps its way in.
+    conn.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(database)))
+
+
+def _let_in(conn: psycopg.Connection[Any], database: str, login: str) -> None:
     conn.execute(
-        sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(row[0]))
+        sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+            sql.Identifier(database), sql.Identifier(login)
+        )
     )
 
 
@@ -177,14 +231,17 @@ def _role_exists(conn: psycopg.Connection[Any], name: str) -> bool:
     return found is not None
 
 
-def _create_login_if_missing(conn: psycopg.Connection[Any], login: str) -> None:
+def _create_login_if_missing(
+    conn: psycopg.Connection[Any], login: str, member_of: str | None = None
+) -> None:
     # Made without a password: until one is set, nobody can log in with it.
-    if not _role_exists(conn, login):
-        conn.execute(
-            sql.SQL("CREATE ROLE {} LOGIN IN ROLE {}").format(
-                sql.Identifier(login), sql.Identifier(KERNEL_ROLE)
-            )
-        )
+    if _role_exists(conn, login):
+        return
+    create = sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(login))
+    if member_of is not None:
+        # One statement, so there is never a login that is not yet a member.
+        create += sql.SQL(" IN ROLE {}").format(sql.Identifier(member_of))
+    conn.execute(create)
 
 
 def _set_password(conn: psycopg.Connection[Any], login: str, password: LoginPassword) -> None:
@@ -205,20 +262,10 @@ def _create_database_if_missing(conn: psycopg.Connection[Any], database: str) ->
         conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
 
 
-def _let_in_only(conn: psycopg.Connection[Any], database: str, login: str) -> None:
-    # Everything, not only the right to connect: by default any role may also
-    # make temporary tables in a database.
-    name = sql.Identifier(database)
-    conn.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(name))
-    conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(name, sql.Identifier(login)))
-
-
-def _migrations() -> list[Any]:
-    """The namespace migration files, ordered by the number they start with."""
-    folder = resources.files("daimonion").joinpath("store", "migrations", "namespace")
+def _migrations(folder: str) -> list[Any]:
+    """The folder's migration files, ordered by the number they start with."""
+    files = resources.files("daimonion").joinpath("store", "migrations", folder)
     numbered = [
-        (int(match.group(1)), f)
-        for f in folder.iterdir()
-        if (match := _MIGRATION.fullmatch(f.name))
+        (int(match.group(1)), f) for f in files.iterdir() if (match := _MIGRATION.fullmatch(f.name))
     ]
     return [f for _, f in sorted(numbered, key=lambda pair: pair[0])]

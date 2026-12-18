@@ -1,0 +1,77 @@
+"""One database as the running kernel reaches it: a pool of connections and one way to use them."""
+
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import psycopg
+from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
+
+logger = logging.getLogger(__name__)
+
+type Connection = psycopg.AsyncConnection[Any]
+
+# How long the kernel waits for Postgres when it starts, and for a free
+# connection while a host is waiting for an answer.
+_OPEN_TIMEOUT = 15.0
+_BORROW_TIMEOUT = 5.0
+
+
+class StoreUnavailable(Exception):
+    """The database cannot be reached or refused the statement."""
+
+
+class Database:
+    """A pool of connections to one database, under that database's own login."""
+
+    def __init__(self, name: str, conninfo: str) -> None:
+        self._name = name
+        self._pool: AsyncConnectionPool[Connection] = AsyncConnectionPool(
+            conninfo,
+            min_size=1,
+            max_size=5,
+            timeout=_BORROW_TIMEOUT,
+            # A connection is tried before it is handed out and replaced if it
+            # is dead, so a restart of Postgres mends itself.
+            check=AsyncConnectionPool.check_connection,
+            open=False,
+        )
+
+    async def open(self) -> None:
+        """Wait for the first connection. Without one the kernel must not start."""
+        await self._pool.open()
+        try:
+            await self._pool.wait(timeout=_OPEN_TIMEOUT)
+        except PoolTimeout as error:
+            await self._pool.close()
+            raise StoreUnavailable(f"no connection to the database {self._name}") from error
+        logger.info("pool opened: %s", self._name)
+
+    async def close(self) -> None:
+        await self._pool.close()
+        logger.info("pool closed: %s", self._name)
+
+    async def run[T](self, work: Callable[[Connection], Awaitable[T]]) -> T:
+        """Do one unit of work in one transaction, and return what it returns.
+
+        Everything in `work` is stored together or, if it raises, not at all.
+        When the connection breaks the work is rolled back and done once more
+        on another. The break may have come just after Postgres stored it, so
+        `work` must be safe to repeat: make the ids before calling, not inside.
+        """
+        try:
+            try:
+                return await self._once(work)
+            except PoolTimeout, PoolClosed:
+                raise
+            except psycopg.OperationalError as error:
+                logger.warning("connection lost, retrying: %s: %s", self._name, error)
+                return await self._once(work)
+        except psycopg.Error as error:
+            logger.error("statement failed: %s: %s", self._name, error)
+            raise StoreUnavailable(f"the database {self._name} did not answer") from error
+
+    async def _once[T](self, work: Callable[[Connection], Awaitable[T]]) -> T:
+        # Leaving this block commits, or rolls back if `work` raised.
+        async with self._pool.connection() as conn:
+            return await work(conn)
