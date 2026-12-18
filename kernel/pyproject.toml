@@ -9,10 +9,18 @@ description = "Your command center for every AI tool. Frictionless. Entirely you
 # 3.14 for uuid7 in the standard library: ids can be made before a row is sent.
 requires-python = ">=3.14"
 dependencies = [
+    # The Model Context Protocol: how hosts reach the tools. It brings starlette,
+    # the web layer underneath.
+    "mcp>=2.3,<3",
     # The Postgres driver. "binary" ships it ready-built; "pool" keeps a set of
     # open connections per namespace.
     "psycopg[binary,pool]>=3.2",
+    # The web server that runs the application.
+    "uvicorn>=0.31",
 ]
+
+[project.scripts]
+daimonion = "daimonion.cli:main"
 
 [dependency-groups]
 dev = [

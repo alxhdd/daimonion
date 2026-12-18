@@ -73,6 +73,41 @@ These are the choices that shaped the design, with the reason for each.
 
 After v1, the kernel learns to route work between your assistants.
 
+## Running what exists today
+
+So far the kernel has two tools, `remember` and `recall`: a note saved in one host can be recalled in another. You need Docker.
+
+1. Copy `.env.example` to `.env` and fill in the three passwords.
+2. Start Postgres and the kernel:
+   ```sh
+   docker compose up -d --build --wait
+   ```
+   Compose lets a variable exported in your shell win over `.env`, so start it from a shell with no `DAIMONION_…` variables set.
+3. Create a token for this machine. It is shown once.
+   ```sh
+   docker compose run --rm setup token create my-laptop
+   ```
+4. Connect each host to `http://localhost:8787/mcp` with that token.
+
+**Claude Code**
+
+```sh
+claude mcp add --transport http daimonion http://localhost:8787/mcp \
+  --header "Authorization: Bearer <your token>"
+```
+
+**Codex**, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.daimonion]
+url = "http://localhost:8787/mcp"
+http_headers = { Authorization = "Bearer <your token>" }
+```
+
+Write the token into the file itself. Codex also offers `bearer_token_env_var`, but its tool servers are started by a background process that outlives your terminal, so a variable you export later never reaches it and the server shows as failed. Keep the file readable by you alone (`chmod 600`).
+
+To check, tell one host "use daimonion to remember that …", then ask the other. `/mcp` in either host shows whether the server is connected.
+
 ## Stack
 
 Python, Postgres with pgvector, Docker, and the Model Context Protocol for the tools. The kernel's jobs run on LangGraph and CrewAI where an agent fits, and are written by hand where prompt caching matters. Traces are emitted as OpenTelemetry and stored in the same database.
