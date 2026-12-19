@@ -110,11 +110,11 @@ To check, tell one host "use daimonion to remember that …", then ask the other
 
 ### The handover in Claude Code
 
-The host adapter connects Claude Code for you, in place of the hand-written entry above, and adds a hook that runs when a session starts. The hook tells the kernel which repository the session is in and puts the answer in front of the model: your standing instructions, your preferences, and that project's open proposals, decisions and facts.
+The host adapter lives in its own repository, [daimonion-adapters](https://github.com/alxhdd/daimonion-adapters), and is installed on the machine you work on, not where the kernel runs. It connects Claude Code for you, in place of the hand-written entry above, and adds a hook that runs when a session starts. The hook tells the kernel which repository the session is in and puts the answer in front of the model: your standing instructions, your preferences, and that project's open proposals, decisions and facts.
 
 ```sh
 export DAIMONION_TOKEN=<your token>        # in your shell profile, so every session has it
-uv tool install ./adapter
+uv tool install git+https://github.com/alxhdd/daimonion-adapters
 daimonion-adapter install claude-code
 ```
 
