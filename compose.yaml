@@ -7,6 +7,10 @@
 # environment. A machine's token is made with:
 #
 #   docker compose run --rm setup token create my-laptop
+#
+# and the character sheet is set with:
+#
+#   docker compose run --rm setup character set --instructions "..."
 
 services:
   postgres:
@@ -36,7 +40,8 @@ services:
     restart: unless-stopped
 
   # Creates or updates the databases and logins, then ends. The only service
-  # that is given the admin password, so it also runs the token commands.
+  # that is given the admin password, so it also runs the token and character
+  # sheet commands.
   setup:
     image: daimonion-kernel
     build: ./kernel
@@ -48,6 +53,7 @@ services:
       # Set-up itself refuses an empty one of these, by name. They are not
       # demanded here so that Postgres can be started alone, as the tests do.
       DAIMONION_TOKENS_PASSWORD: ${DAIMONION_TOKENS_PASSWORD:-}
+      DAIMONION_REGISTRY_PASSWORD: ${DAIMONION_REGISTRY_PASSWORD:-}
       DAIMONION_PERSONAL_PASSWORD: ${DAIMONION_PERSONAL_PASSWORD:-}
     depends_on:
       postgres:
@@ -60,6 +66,7 @@ services:
       DAIMONION_DB_HOST: postgres
       DAIMONION_DB_PORT: "5432"
       DAIMONION_TOKENS_PASSWORD: ${DAIMONION_TOKENS_PASSWORD:-}
+      DAIMONION_REGISTRY_PASSWORD: ${DAIMONION_REGISTRY_PASSWORD:-}
       DAIMONION_PERSONAL_PASSWORD: ${DAIMONION_PERSONAL_PASSWORD:-}
     ports:
       # This machine only, until there is a private network to offer it on.

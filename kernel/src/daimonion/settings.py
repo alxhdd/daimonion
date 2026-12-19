@@ -7,6 +7,7 @@ from psycopg.conninfo import make_conninfo
 
 from daimonion.store.setup import (
     DATABASE_PREFIX,
+    REGISTRY_LOGIN,
     TOKENS_LOGIN,
     AdminConnection,
     LoginPassword,
@@ -31,10 +32,14 @@ class Settings:
     db_host: str
     db_port: str
     tokens_password: LoginPassword = field(repr=False)
+    registry_password: LoginPassword = field(repr=False)
     namespace_passwords: dict[Namespace, LoginPassword] = field(repr=False)
 
     def tokens_conninfo(self) -> str:
         return self._conninfo(_SHARED_DATABASE, TOKENS_LOGIN, self.tokens_password)
+
+    def registry_conninfo(self) -> str:
+        return self._conninfo(_SHARED_DATABASE, REGISTRY_LOGIN, self.registry_password)
 
     def namespace_conninfo(self, namespace: Namespace) -> str:
         name = DATABASE_PREFIX + namespace
@@ -52,6 +57,7 @@ def read_settings() -> Settings:
         db_host=_db_host(),
         db_port=_db_port(),
         tokens_password=LoginPassword(_required("DAIMONION_TOKENS_PASSWORD")),
+        registry_password=LoginPassword(_required("DAIMONION_REGISTRY_PASSWORD")),
         namespace_passwords={
             name: LoginPassword(_required(f"DAIMONION_{name.upper()}_PASSWORD"))
             for name in NAMESPACES

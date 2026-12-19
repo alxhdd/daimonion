@@ -75,9 +75,9 @@ After v1, the kernel learns to route work between your assistants.
 
 ## Running what exists today
 
-So far the kernel has two tools, `remember` and `recall`: a note saved in one host can be recalled in another. You need Docker.
+So far the kernel has two tools, `remember` and `recall`, and Claude Code gets a handover at the start of every session: a note saved in one host can be recalled in another, and what was noted in a project is in front of the next session there before you type. You need Docker.
 
-1. Copy `.env.example` to `.env` and fill in the three passwords.
+1. Copy `.env.example` to `.env` and fill in the four passwords.
 2. Start Postgres and the kernel:
    ```sh
    docker compose up -d --build --wait
@@ -107,6 +107,26 @@ http_headers = { Authorization = "Bearer <your token>" }
 Write the token into the file itself. Codex also offers `bearer_token_env_var`, but its tool servers are started by a background process that outlives your terminal, so a variable you export later never reaches it and the server shows as failed. Keep the file readable by you alone (`chmod 600`).
 
 To check, tell one host "use daimonion to remember that …", then ask the other. `/mcp` in either host shows whether the server is connected.
+
+### The handover in Claude Code
+
+The host adapter connects Claude Code for you, in place of the hand-written entry above, and adds a hook that runs when a session starts. The hook tells the kernel which repository the session is in and puts the answer in front of the model: your standing instructions, your preferences, and that project's open proposals, decisions and facts.
+
+```sh
+export DAIMONION_TOKEN=<your token>        # in your shell profile, so every session has it
+uv tool install ./adapter
+daimonion-adapter install claude-code
+```
+
+`daimonion-adapter remove claude-code` takes out exactly what install added. If you already added a `daimonion` entry by hand, remove it first (`claude mcp remove daimonion`): install will not overwrite an entry it did not write.
+
+A project is one repository, known by its git remote address, or by its folder when it has no remote. Nothing is written into the repository. A memory is kept for the project it was noted in, or as general when it is about you; a preference is general unless you say otherwise.
+
+Your standing instructions come from the character sheet, which only you can change:
+
+```sh
+docker compose run --rm setup character set --instructions "Ask before deleting anything."
+```
 
 ## Stack
 

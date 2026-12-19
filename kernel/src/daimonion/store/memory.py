@@ -15,6 +15,7 @@ from typing import Any, Literal, NewType
 from psycopg import errors
 
 from daimonion.store.database import Connection, Database
+from daimonion.store.place import Origin, ProjectId, SessionId
 
 RECALL_LIMIT = 8
 
@@ -24,12 +25,9 @@ MemoryId = NewType("MemoryId", uuid.UUID)
 MemoryKind = Literal["decision", "proposal", "fact", "preference", "summary"]
 
 
-@dataclass(frozen=True)
-class Origin:
-    """Where a piece of text came from. Filled in by the kernel, never by a model."""
-
-    host: str
-    machine: str
+# Held by every change to memory, and alone by a handover being built, so the
+# two never overlap. Any number will do, as long as both ask for the same one.
+HANDOVER_LOCK = 0x48414E44
 
 
 @dataclass(frozen=True)
@@ -37,6 +35,9 @@ class Observation:
     id: ObservationId
     created_at: datetime
     origin: Origin
+    # Where it was said. None outside any repository, or when that is not known.
+    project: ProjectId | None
+    session: SessionId | None
     body: str
 
 
@@ -46,6 +47,8 @@ class Memory:
     created_at: datetime
     kind: MemoryKind
     body: str
+    # Its scope: one project, or None for general.
+    project: ProjectId | None
     origins: tuple[Origin, ...]
 
 
@@ -58,7 +61,7 @@ class UnknownObservation(Exception):
 # A memory with the origins of its sources, gathered into one JSON list so that
 # a memory resting on several observations is still one row.
 _SELECT_MEMORY = """
-    SELECT m.id, m.created_at, m.kind, m.body,
+    SELECT m.id, m.created_at, m.kind, m.body, m.project,
            (SELECT json_agg(DISTINCT jsonb_build_object('host', o.host, 'machine', o.machine))
               FROM memory_sources s
               JOIN observations o ON o.id = s.observation_id
@@ -96,7 +99,12 @@ class MemoryStore:
         self._database = database
 
     async def record_note(
-        self, body: str, origin: Origin, id: ObservationId | None = None
+        self,
+        body: str,
+        origin: Origin,
+        project: ProjectId | None = None,
+        session: SessionId | None = None,
+        id: ObservationId | None = None,
     ) -> Observation:
         """Keep a note exactly as it arrived.
 
@@ -107,33 +115,46 @@ class MemoryStore:
 
         async def work(conn: Connection) -> Observation:
             await conn.execute(
-                "INSERT INTO observations (id, kind, host, machine, body)"
-                " VALUES (%s, 'note', %s, %s, %s) ON CONFLICT (id) DO NOTHING",
-                (observation, origin.host, origin.machine, body),
+                "INSERT INTO observations (id, kind, host, machine, project, session, body)"
+                " VALUES (%s, 'note', %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                (observation, origin.host, origin.machine, project, session, body),
             )
             cursor = await conn.execute(
-                "SELECT id, created_at, host, machine, body FROM observations WHERE id = %s",
+                "SELECT id, created_at, host, machine, project, session, body"
+                "  FROM observations WHERE id = %s",
                 (observation,),
             )
             row = await cursor.fetchone()
             assert row is not None
-            return Observation(row[0], row[1], Origin(row[2], row[3]), row[4])
+            return Observation(row[0], row[1], Origin(row[2], row[3]), row[4], row[5], row[6])
 
         return await self._database.run(work)
 
     async def add_memory(
-        self, kind: MemoryKind, body: str, sources: Sequence[ObservationId]
+        self,
+        kind: MemoryKind,
+        body: str,
+        sources: Sequence[ObservationId],
+        project: ProjectId | None = None,
     ) -> Memory:
-        """Add a memory and its links to what it rests on, together or not at all."""
+        """Add a memory and its links to what it rests on, together or not at all.
+
+        Without a project the memory is general. The handovers it belongs in
+        are marked stale in the same transaction, so none can go on saying it
+        is up to date.
+        """
         if not sources:
             raise ValueError("a memory rests on at least one observation")
         memory = MemoryId(uuid.uuid7())
 
         async def work(conn: Connection) -> Memory:
+            # Shared: changes to memory do not wait for each other, only for a
+            # handover that is being built just now.
+            await conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (HANDOVER_LOCK,))
             await conn.execute(
-                "INSERT INTO memories (id, kind, body) VALUES (%s, %s, %s)"
+                "INSERT INTO memories (id, kind, body, project) VALUES (%s, %s, %s, %s)"
                 " ON CONFLICT (id) DO NOTHING",
-                (memory, kind, body),
+                (memory, kind, body, project),
             )
             for source in sources:
                 try:
@@ -144,12 +165,57 @@ class MemoryStore:
                     )
                 except errors.ForeignKeyViolation as error:
                     raise UnknownObservation(source) from error
+            # A general memory is in every handover; a project's, in its own.
+            await conn.execute(
+                "UPDATE handovers SET stale = true"
+                " WHERE NOT stale AND (%(project)s::uuid IS NULL OR project = %(project)s)",
+                {"project": project},
+            )
             cursor = await conn.execute(_SELECT_MEMORY + " WHERE m.id = %s", (memory,))
             row = await cursor.fetchone()
             assert row is not None
             return _memory(row)
 
         return await self._database.run(work)
+
+    async def handed_over(
+        self, project: ProjectId | None, within: Connection | None = None
+    ) -> list[Memory]:
+        """What a handover may hold: the current general memories and the project's own.
+
+        Summaries are left out. Ordered as a handover wants them: preferences,
+        proposals, decisions, facts, and within each the newest first.
+
+        `within` is a unit of work already under way: given one, the memories
+        are read as part of it and not on a connection of their own.
+        """
+
+        async def work(conn: Connection) -> list[Memory]:
+            cursor = await conn.execute(
+                _SELECT_MEMORY + " WHERE m.status = 'current' AND m.kind <> 'summary'"
+                "     AND (m.project IS NULL OR m.project = %s)"
+                " ORDER BY array_position(ARRAY['preference', 'proposal', 'decision', 'fact'],"
+                "                         m.kind), m.id DESC",
+                (project,),
+            )
+            return [_memory(row) for row in await cursor.fetchall()]
+
+        return await (work(within) if within is not None else self._database.run(work))
+
+    async def by_ids(
+        self, memories: Sequence[MemoryId], within: Connection | None = None
+    ) -> list[Memory]:
+        """The current ones among the memories named, in the order named."""
+
+        async def work(conn: Connection) -> list[Memory]:
+            cursor = await conn.execute(
+                _SELECT_MEMORY + " WHERE m.status = 'current' AND m.id = ANY(%s)",
+                (list(memories),),
+            )
+            found = {memory.id: memory for memory in map(_memory, await cursor.fetchall())}
+            return [found[id] for id in memories if id in found]
+
+        return await (work(within) if within is not None else self._database.run(work))
 
     async def search(self, question: str, limit: int = RECALL_LIMIT) -> list[Memory]:
         """Current memories that share a meaningful word with the question, closest first.
@@ -165,5 +231,7 @@ class MemoryStore:
 
 
 def _memory(row: tuple[Any, ...]) -> Memory:
-    id, created_at, kind, body, origins = row
-    return Memory(id, created_at, kind, body, tuple(Origin(**origin) for origin in origins))
+    id, created_at, kind, body, project, origins = row
+    return Memory(
+        id, created_at, kind, body, project, tuple(Origin(**origin) for origin in origins)
+    )

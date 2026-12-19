@@ -1,4 +1,4 @@
-"""Set-up: each namespace's database, login, wall and migrations, and the store of tokens.
+"""Set-up: each namespace's database, login, wall and migrations, and the shared database.
 
 Written from spec/setup.hhhop.
 
@@ -18,10 +18,11 @@ from psycopg.conninfo import make_conninfo
 KERNEL_ROLE = "daimonion_kernel"
 DATABASE_PREFIX = "daimonion_"
 TOKENS_LOGIN = "daimonion_tokens"
+REGISTRY_LOGIN = "daimonion_registry"
 
 # A namespace's login is the prefix and its name, so one with any of these names
-# would take over a role of Daimonion's own: the admin, the group or the one above.
-_RESERVED = {"admin", "kernel", "tokens"}
+# would take over a role of Daimonion's own: the admin, the group or the two above.
+_RESERVED = {"admin", "kernel", "tokens", "registry"}
 
 Namespace = NewType("Namespace", str)
 LoginPassword = NewType("LoginPassword", str)
@@ -102,21 +103,29 @@ class NamespaceSetup:
     def __init__(self, admin: AdminConnection) -> None:
         self._admin = admin
 
-    def create_token_store(self, password: LoginPassword) -> None:
-        """Make the shared database ready: the tokens table, and a login that can only read it.
+    def create_shared_store(self, tokens: LoginPassword, registry: LoginPassword) -> None:
+        """Make the shared database ready: its tables and its two logins.
+
+        The tokens login can read the tokens and change nothing. The registry
+        login can read and add projects and sessions, and read the character
+        sheet. Neither can read what the other reads.
 
         Safe to repeat, like create_namespace.
         """
-        if not password:
-            raise EmptyPassword(TOKENS_LOGIN)
+        logins = {TOKENS_LOGIN: tokens, REGISTRY_LOGIN: registry}
+        for login, password in logins.items():
+            if not password:
+                raise EmptyPassword(login)
         with self._admin.connect() as conn:
             try:
                 shared = _close_shared_database(conn)
-                _create_login_if_missing(conn, TOKENS_LOGIN)
-                _set_password(conn, TOKENS_LOGIN, password)
-                _let_in(conn, shared, TOKENS_LOGIN)
+                for login, password in logins.items():
+                    _create_login_if_missing(conn, login)
+                    _set_password(conn, login, password)
+                    _let_in(conn, shared, login)
             except psycopg.Error as error:
                 raise SetupFailed(str(error).strip()) from error
+            # After the logins: the migrations name both in their grants.
             _apply_migrations(conn, "shared")
 
     def create_namespace(self, name: str, password: LoginPassword) -> NamespaceAccess:

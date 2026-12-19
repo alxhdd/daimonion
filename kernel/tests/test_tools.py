@@ -1,55 +1,16 @@
 """The whole path, as a host takes it: a real kernel over HTTP, from remember to recall."""
 
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 
-import anyio
 import httpx2
 import pytest
-import uvicorn
-from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, Implementation, TextContent
 
-from daimonion.service import running_app
 from daimonion.settings import Settings
 from daimonion.store.setup import AdminConnection
 from daimonion.tokens import MachineHasToken, create_token, revoke_token
+from over_http import call, running_kernel, text_of
 
 pytestmark = pytest.mark.anyio
-
-
-@asynccontextmanager
-async def running_kernel(settings: Settings) -> AsyncGenerator[str]:
-    """A kernel on a free port, for as long as the block lasts. Yields its address."""
-    async with running_app(settings) as app:
-        server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(server.serve)
-            with anyio.fail_after(10):
-                while not server.started:
-                    await anyio.sleep(0.01)
-            port = server.servers[0].sockets[0].getsockname()[1]
-            yield f"http://127.0.0.1:{port}"
-            server.should_exit = True
-
-
-async def call(
-    address: str, token: str, host: str, tool: str, arguments: dict[str, str], mode: str = "auto"
-) -> CallToolResult:
-    """Connect as the named host, call one tool and leave."""
-    headers = {"Authorization": f"Bearer {token}"}
-    async with httpx2.AsyncClient(headers=headers) as http:
-        transport = streamable_http_client(f"{address}/mcp", http_client=http)
-        info = Implementation(name=host, version="1")
-        async with Client(transport, client_info=info, mode=mode) as client:
-            return await client.call_tool(tool, arguments)
-
-
-def text_of(result: CallToolResult) -> str:
-    content = result.content[0]
-    assert isinstance(content, TextContent)
-    return content.text
 
 
 # "legacy" is the protocol from before July 2026, which hosts may still speak.
@@ -62,7 +23,7 @@ async def test_a_note_crosses_hosts_and_a_restart(
         said = await call(
             address, token, "claude-code", "remember", {"text": "We deploy on Thursdays"}, mode
         )
-        assert text_of(said) == "Remembered as a fact: We deploy on Thursdays"
+        assert text_of(said) == "Remembered as a fact, general: We deploy on Thursdays"
 
     async with running_kernel(settings) as address:
         found = text_of(
@@ -96,6 +57,17 @@ async def test_an_empty_note_is_refused(
         result = await call(address, token, "codex", "remember", {"text": " \n "})
         assert result.is_error
         assert "nothing to remember" in text_of(result)
+
+
+async def test_text_no_database_can_hold_is_refused_for_what_it_is(
+    settings: Settings, fresh_token: Callable[[], tuple[str, str]]
+) -> None:
+    _, token = fresh_token()
+    async with running_kernel(settings) as address:
+        result = await call(address, token, "codex", "remember", {"text": "a\x00b"})
+        assert result.is_error and "cannot be stored" in text_of(result)
+        found = await call(address, token, "codex", "recall", {"question": "a\x00b"})
+        assert text_of(found) == "Nothing in memory is close to that."
 
 
 async def test_a_request_without_a_valid_token_is_refused(

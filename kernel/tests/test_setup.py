@@ -43,8 +43,9 @@ def test_creating_again_changes_nothing(
     assert namespace_setup.create_namespace(name, LoginPassword("secret")) == first
     assert namespace_setup.migrate(name) == []
     with admin.connect(first.database) as conn:
-        assert conn.execute("SELECT name FROM schema_migrations").fetchall() == [
-            ("0001_notes_and_memories.sql",)
+        assert conn.execute("SELECT name FROM schema_migrations ORDER BY name").fetchall() == [
+            ("0001_notes_and_memories.sql",),
+            ("0002_projects_and_handovers.sql",),
         ]
 
 
@@ -85,9 +86,35 @@ def test_the_password_follows_the_one_given(
         log_in(admin, access.login, "first", access.database)
 
 
-# The last three would share a login with a role of Daimonion's own.
+def test_the_shared_logins_see_only_their_own(
+    admin: AdminConnection, namespace_setup: NamespaceSetup
+) -> None:
+    namespace_setup.create_shared_store(LoginPassword("tokens"), LoginPassword("registry"))
+
+    with log_in(admin, "daimonion_registry", "registry", "daimonion") as conn:
+        conn.execute("SELECT 1 FROM projects")
+        conn.execute("SELECT 1 FROM character_sheets")
+        for refused in (
+            "SELECT 1 FROM tokens",
+            "UPDATE projects SET namespace = 'other'",
+            "DELETE FROM sessions",
+            "DELETE FROM project_roots",
+            "INSERT INTO character_sheets (name, voice, instructions) VALUES ('n', '', '')",
+            "CREATE TABLE mine (id int)",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(refused)
+
+    with log_in(admin, "daimonion_tokens", "tokens", "daimonion") as conn:
+        conn.execute("SELECT 1 FROM tokens")
+        for refused in ("SELECT 1 FROM projects", "SELECT 1 FROM sessions"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(refused)
+
+
+# The last four would share a login with a role of Daimonion's own.
 @pytest.mark.parametrize(
-    "name", ['Robert"; DROP', "", "1st", "a" * 41, "admin", "kernel", "tokens"]
+    "name", ['Robert"; DROP', "", "1st", "a" * 41, "admin", "kernel", "tokens", "registry"]
 )
 def test_a_bad_name_is_refused(namespace_setup: NamespaceSetup, name: str) -> None:
     with pytest.raises(InvalidNamespaceName):
