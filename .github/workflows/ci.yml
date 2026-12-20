@@ -1,0 +1,74 @@
+# Runs the kernel's checks on every push to master and every pull request:
+# the tests against a real Postgres, then the linter, the formatter and the
+# type checker. The same four commands a developer runs by hand in kernel/.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      # The image compose.yaml uses. It lives only for this run, so the
+      # password is not a secret: nothing real is ever stored behind it.
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: daimonion_admin
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: daimonion
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U daimonion_admin -d daimonion"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+
+    env:
+      # What tests/conftest.py reads to find the check instance.
+      DAIMONION_ADMIN_PASSWORD: ci
+      DAIMONION_DB_PORT: "5432"
+
+    defaults:
+      run:
+        working-directory: kernel
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: kernel/uv.lock
+
+      # --locked fails if uv.lock no longer matches pyproject.toml, so a
+      # forgotten lock update is caught here and not on the server.
+      - name: Install
+        run: uv sync --locked
+
+      - name: Tests
+        run: uv run --no-sync pytest -q
+
+      - name: Lint
+        run: uv run --no-sync ruff check .
+
+      - name: Format
+        run: uv run --no-sync ruff format --check .
+
+      - name: Types
+        run: uv run --no-sync pyright
