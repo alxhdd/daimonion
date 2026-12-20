@@ -5,13 +5,15 @@ from contextlib import AsyncExitStack, asynccontextmanager
 
 from starlette.types import ASGIApp
 
+from daimonion.character import CharacterSheets
 from daimonion.consolidation import PlainDistiller
 from daimonion.kernel import Kernel
 from daimonion.settings import Settings
 from daimonion.store.database import Database
+from daimonion.store.projects import ProjectRegistry
 from daimonion.store.setup import Namespace
 from daimonion.tokens import TokenCheck
-from daimonion.tools import create_app
+from daimonion.web import create_app
 
 
 @asynccontextmanager
@@ -29,7 +31,16 @@ async def running_app(settings: Settings) -> AsyncGenerator[ASGIApp]:
             return database
 
         tokens = TokenCheck(await open_database("tokens", settings.tokens_conninfo()))
+        # The shared database a second time, under the login that may read and
+        # add projects and sessions. The tokens login above can do neither.
+        registry = await open_database("registry", settings.registry_conninfo())
         databases: dict[Namespace, Database] = {}
         for name in settings.namespace_passwords:
             databases[name] = await open_database(name, settings.namespace_conninfo(name))
-        yield create_app(Kernel(databases, PlainDistiller()), tokens)
+        kernel = Kernel(
+            databases, ProjectRegistry(registry), CharacterSheets(registry), PlainDistiller()
+        )
+        # Pushed last, so it runs first: the work in the background finishes
+        # while the databases are still open.
+        opened.push_async_callback(kernel.close)
+        yield create_app(kernel, tokens)

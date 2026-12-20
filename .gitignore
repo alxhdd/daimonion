@@ -14,5 +14,8 @@ dist/
 build/
 spec/
 
+# The host adapters are their own repository, checked out here beside the kernel.
+/adapter/
+
 # macOS
 .DS_Store

@@ -8,6 +8,7 @@ import sys
 import uvicorn
 from psycopg.errors import UndefinedTable
 
+from daimonion.character import SheetTooLong, read_character, set_character
 from daimonion.service import running_app
 from daimonion.settings import NAMESPACES, MissingSetting, read_admin, read_settings
 from daimonion.store.database import StoreUnavailable
@@ -36,12 +37,24 @@ def main() -> None:
     for action, text in (("create", "make a token, shown once"), ("revoke", "stop a token")):
         actions.add_parser(action, help=text).add_argument("machine", help="your name for it")
 
+    character = commands.add_parser("character", help="show or change the character sheet")
+    sheet = character.add_subparsers(dest="action", required=True)
+    sheet.add_parser("show", help="print the sheet as it is now")
+    change = sheet.add_parser("set", help="change the parts named; the others stay as they are")
+    change.add_argument("--name", help="what the assistant is called")
+    change.add_argument("--voice", help="how it speaks, in a few lines")
+    change.add_argument("--instructions", help="how to work with you, whatever the task")
+
     arguments = parser.parse_args()
     try:
         if arguments.command == "setup":
             _setup()
         elif arguments.command == "serve":
             asyncio.run(_serve(arguments.host, arguments.port))
+        elif arguments.command == "character":
+            if arguments.action == "set":
+                set_character(read_admin(), arguments.name, arguments.voice, arguments.instructions)
+            _show_character()
         elif arguments.action == "create":
             _create_token(arguments.machine)
         else:
@@ -53,6 +66,7 @@ def main() -> None:
         MigrationFailed,
         MissingSetting,
         SetupFailed,
+        SheetTooLong,
         StoreUnavailable,
     ) as error:
         sys.exit(f"daimonion: {error}")
@@ -63,10 +77,20 @@ def main() -> None:
 def _setup() -> None:
     settings = read_settings()
     setup = NamespaceSetup(read_admin())
-    setup.create_token_store(settings.tokens_password)
+    setup.create_shared_store(settings.tokens_password, settings.registry_password)
     for namespace, password in settings.namespace_passwords.items():
         setup.create_namespace(namespace, password)
         print(f"The namespace {namespace} is ready.")
+
+
+def _show_character() -> None:
+    sheet = read_character(read_admin())
+    if sheet is None:
+        print("No character sheet is set yet. Set one with: daimonion character set")
+        return
+    print(f"Name: {sheet.name}")
+    print(f"Voice: {sheet.voice or '(not set)'}")
+    print(f"Standing instructions: {sheet.instructions or '(not set)'}")
 
 
 def _create_token(machine: str) -> None:

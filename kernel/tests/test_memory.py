@@ -6,7 +6,8 @@ import pytest
 
 from daimonion.consolidation import Added, NewMemory, ProposalGate, Refused
 from daimonion.store.database import Database
-from daimonion.store.memory import MemoryStore, ObservationId, Origin, UnknownObservation
+from daimonion.store.memory import MemoryStore, ObservationId, UnknownObservation
+from daimonion.store.place import Origin
 from daimonion.store.setup import AdminConnection
 
 pytestmark = pytest.mark.anyio
@@ -27,8 +28,8 @@ async def test_a_note_is_kept_as_it_arrived(database: Database) -> None:
 async def test_the_same_note_sent_twice_is_stored_once(database: Database) -> None:
     store = MemoryStore(database)
     sent = ObservationId(uuid.uuid7())
-    first = await store.record_note("once", ORIGIN, sent)
-    assert await store.record_note("something else", ORIGIN, sent) == first
+    first = await store.record_note("once", ORIGIN, id=sent)
+    assert await store.record_note("something else", ORIGIN, id=sent) == first
 
 
 async def test_a_memory_without_its_source_is_not_stored(database: Database) -> None:
@@ -77,7 +78,7 @@ async def test_the_gate_refuses_one_proposal_and_applies_the_next(database: Data
             NewMemory("fact", "   ", (shown.id,)),
             NewMemory("fact", "cites what it was shown", (shown.id,)),
         ],
-        [shown.id],
+        [shown],
     )
     assert [type(verdict) for verdict in verdicts] == [Refused, Refused, Refused, Added]
     assert len(await store.search("cites")) == 1

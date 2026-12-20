@@ -21,6 +21,20 @@ class StoreUnavailable(Exception):
     """The database cannot be reached or refused the statement."""
 
 
+def storable(text: str) -> bool:
+    """Whether Postgres can hold this text at all.
+
+    It cannot hold a NUL character, nor half of a character pair, which JSON
+    can carry and UTF-8 cannot. Asked at the door, so that such text is refused
+    for what it is and not reported as the database being down.
+    """
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return "\x00" not in text
+
+
 class Database:
     """A pool of connections to one database, under that database's own login."""
 

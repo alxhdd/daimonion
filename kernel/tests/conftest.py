@@ -36,8 +36,8 @@ def admin() -> AdminConnection:
 
     connection = AdminConnection(conninfo)
     with connection.connect() as conn:
-        # The tests set the password of the tokens login, which would lock a real
-        # kernel out. A real instance is known by its personal namespace.
+        # The tests set the passwords of the shared database's logins, which would
+        # lock a real kernel out. A real instance is known by its personal namespace.
         if conn.execute(
             "SELECT 1 FROM pg_database WHERE datname = 'daimonion_personal'"
         ).fetchone():
@@ -62,6 +62,21 @@ def fresh_namespace(admin: AdminConnection) -> Iterator[Callable[[], str]]:
     yield _fresh_namespace
 
     with admin.connect() as conn:
+        # What the namespaces left in the shared database, if it has been set up.
+        if conn.execute("SELECT to_regclass('sessions')").fetchone() != (None,):
+            for table in ("sessions", "project_remotes"):
+                conn.execute(
+                    sql.SQL("DELETE FROM {} WHERE namespace = ANY(%s)").format(
+                        sql.Identifier(table)
+                    ),
+                    (namespaces,),
+                )
+            conn.execute(
+                "DELETE FROM project_roots WHERE project_id IN"
+                " (SELECT id FROM projects WHERE namespace = ANY(%s))",
+                (namespaces,),
+            )
+            conn.execute("DELETE FROM projects WHERE namespace = ANY(%s)", (namespaces,))
         for namespace in namespaces:
             database = DATABASE_PREFIX + namespace
             login = database
@@ -83,13 +98,14 @@ def settings(
 ) -> Settings:
     """Settings for a kernel with one fresh namespace, set up and ready."""
     password = LoginPassword("secret")
-    namespace_setup.create_token_store(password)
+    namespace_setup.create_shared_store(password, password)
     namespace = namespace_setup.create_namespace(fresh_namespace(), password).namespace
     server = conninfo_to_dict(admin.conninfo)
     return Settings(
         db_host=str(server["host"]),
         db_port=str(server["port"]),
         tokens_password=password,
+        registry_password=password,
         namespace_passwords={namespace: password},
     )
 
@@ -104,6 +120,15 @@ def namespace(settings: Settings) -> Namespace:
 async def database(settings: Settings, namespace: Namespace) -> AsyncIterator[Database]:
     """That namespace's database, reached as the kernel reaches it."""
     database = Database(namespace, settings.namespace_conninfo(namespace))
+    await database.open()
+    yield database
+    await database.close()
+
+
+@pytest.fixture
+async def registry(settings: Settings) -> AsyncIterator[Database]:
+    """The shared database, reached as the kernel reaches its projects and sessions."""
+    database = Database("registry", settings.registry_conninfo())
     await database.open()
     yield database
     await database.close()
