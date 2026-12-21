@@ -20,4 +20,6 @@ USER daimonion
 
 ENV PATH="/app/.venv/bin:$PATH"
 ENTRYPOINT ["daimonion"]
-CMD ["serve", "--host", "0.0.0.0"]
+# Inside the container both sides listen on every address; compose.yaml is what
+# publishes each port, and it offers the owner side to the server itself only.
+CMD ["serve", "--host", "0.0.0.0", "--owner-host", "0.0.0.0"]

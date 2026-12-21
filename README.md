@@ -75,9 +75,9 @@ After v1, the kernel learns to route work between your assistants.
 
 ## Running what exists today
 
-So far the kernel has two tools, `remember` and `recall`, and Claude Code gets a handover at the start of every session: a note saved in one host can be recalled in another, and what was noted in a project is in front of the next session there before you type. You need Docker.
+So far the kernel has two tools, `remember` and `recall`, Claude Code gets a handover at the start of every session, and every Claude Code session is captured as it happens: a note saved in one host can be recalled in another, what was noted in a project is in front of the next session there before you type, and you can read any session back, turn by turn. You need Docker.
 
-1. Copy `.env.example` to `.env` and fill in the four passwords.
+1. Copy `.env.example` to `.env` and fill in the passwords and the owner key.
 2. Start Postgres and the kernel:
    ```sh
    docker compose up -d --build --wait
@@ -127,6 +127,30 @@ Your standing instructions come from the character sheet, which only you can cha
 ```sh
 docker compose run --rm setup character set --instructions "Ask before deleting anything."
 ```
+
+### Captured sessions
+
+The same install adds hooks that send what Claude Code writes about a session to the kernel: after each turn and each tool, in the background, so a session never waits for them. Nothing is copied on your machine; the adapter keeps only a note of how far the kernel has each session, and whatever could not be sent goes the next time any session starts. Subagents are kept as sessions of their own, under the session that started them.
+
+Sessions from before the install are sent only when you ask. The command first shows how many there are and how much they hold:
+
+```sh
+daimonion-adapter send-history claude-code            # or --folder PATH, --since 2026-12-01
+```
+
+You read them back on the owner side, which is a second port (8788) that answers only to the owner key in `.env`, never to a machine's token. It is offered on the kernel's own machine only; without a key of at least 32 characters it is not opened at all.
+
+```sh
+docker compose run --rm setup projects                # then: sessions <project>, transcript <session>, output <call>
+```
+
+A transcript shows each tool call without its output; `output` fetches one. Every output is kept to start with. To keep those over 64 KB for 30 days only:
+
+```sh
+docker compose run --rm setup tool-output set --keep what-matters
+```
+
+An instance from before this needs `DAIMONION_PERSONAL_OWNER_PASSWORD` and `DAIMONION_OWNER_KEY` added to its `.env`, then `docker compose up -d --build --wait`.
 
 ## Stack
 

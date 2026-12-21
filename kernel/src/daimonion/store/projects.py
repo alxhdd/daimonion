@@ -40,6 +40,8 @@ class Project:
     namespace: Namespace
     created_at: datetime
     remotes: tuple[Remote, ...]
+    # Its folders, each as "machine: path", newest first.
+    roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,10 @@ class Session:
     namespace: Namespace
     project: ProjectId | None
     origin: Origin
+    # For a child session (a subagent's work): the session it was started from.
+    parent: SessionId | None = None
+    # The outside agent's own id for it.
+    host_session: str = ""
     # Not stored, and no part of what makes two sessions equal: whether the
     # announcement that returned this session is the one that added it.
     first_seen: bool = field(default=False, compare=False)
@@ -64,6 +70,9 @@ class Announcement:
     root: str | None
     main_root: str | None
     remote: str | None
+    # For a child session: the host's own id for its parent. Left out by the
+    # session-start hook; given by a transcript delivery.
+    parent_host_session: str | None = None
 
 
 class NotARemote(ValueError):
@@ -139,6 +148,7 @@ class ProjectRegistry:
         # Made here and not in `work`, so that doing the work twice adds nothing twice.
         new_session = SessionId(uuid.uuid7())
         new_project = ProjectId(uuid.uuid7())
+        new_parent = SessionId(uuid.uuid7())
 
         async def work(conn: Connection) -> Session:
             # One announcement at a time, until the transaction ends. Two
@@ -154,36 +164,33 @@ class ProjectRegistry:
             if (row := await cursor.fetchone()) is not None:
                 return _session(row)
 
-            project = None
-            if report.root is not None:
-                main_root = report.main_root or report.root
-                project = await _find(conn, namespace, machine, remote, main_root)
-                if project is None:
-                    project = new_project
-                    await conn.execute(
-                        "INSERT INTO projects (id, namespace) VALUES (%s, %s)"
-                        " ON CONFLICT (id) DO NOTHING",
-                        (project, namespace),
-                    )
-                if remote is not None:
-                    await conn.execute(
-                        "INSERT INTO project_remotes (namespace, remote, project_id)"
-                        " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        (namespace, remote, project),
-                    )
-                for path in dict.fromkeys((report.root, main_root)):
-                    if await _project_of_folder(conn, machine, path) != project:
-                        await conn.execute(
-                            "INSERT INTO project_roots (project_id, machine, path)"
-                            " VALUES (%s, %s, %s)",
-                            (project, machine, path),
-                        )
+            parent = None
+            if report.parent_host_session is not None:
+                # A child session is in its parent's project, wherever it ran.
+                # A parent the kernel has never heard of is added first, at
+                # the same place.
+                cursor = await conn.execute(
+                    _SELECT_SESSION
+                    + " WHERE namespace = %s AND machine = %s AND host = %s AND host_session = %s",
+                    (namespace, machine, report.host, report.parent_host_session),
+                )
+                if (row := await cursor.fetchone()) is not None:
+                    held = _session(row)
+                    parent, project = held.id, held.project
+                else:
+                    parent = new_parent
+                    project = await _place(conn, namespace, machine, report, remote, new_project)
+                    await _add_session(
+                        conn, parent, namespace, project, machine, report.host,
+                        report.parent_host_session, None,
+                    )  # fmt: skip
+            else:
+                project = await _place(conn, namespace, machine, report, remote, new_project)
 
-            await conn.execute(
-                "INSERT INTO sessions (id, namespace, project_id, host, machine, host_session)"
-                " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
-                (new_session, namespace, project, report.host, machine, report.host_session),
-            )
+            await _add_session(
+                conn, new_session, namespace, project, machine, report.host,
+                report.host_session, parent,
+            )  # fmt: skip
             cursor = await conn.execute(_SELECT_SESSION + " WHERE id = %s", (new_session,))
             row = await cursor.fetchone()
             assert row is not None
@@ -251,29 +258,160 @@ class ProjectRegistry:
 
         return await self._database.run(work)
 
+    async def projects_in(self, namespace: Namespace) -> list[Project]:
+        """For the owner side: every project of a namespace, with its remotes and its roots."""
 
-_SELECT_SESSION = "SELECT id, created_at, namespace, project_id, host, machine FROM sessions"
+        async def work(conn: Connection) -> list[Project]:
+            cursor = await conn.execute(_SELECT_PROJECT + " WHERE p.namespace = %s", (namespace,))
+            return [_as_project(row) for row in await cursor.fetchall()]
+
+        return await self._database.run(work)
+
+    async def sessions_in(
+        self, namespace: Namespace, project: ProjectId | None, start: int, limit: int
+    ) -> list[Session]:
+        """For the owner side: the sessions of a project, newest first.
+
+        With no project, the sessions outside any repository. Child sessions
+        are left out; `children_of` gives them.
+        """
+
+        async def work(conn: Connection) -> list[Session] | None:
+            if project is not None and await _project(conn, project, [namespace]) is None:
+                return None
+            cursor = await conn.execute(
+                _SELECT_SESSION + " WHERE namespace = %s AND project_id IS NOT DISTINCT FROM %s"
+                "   AND parent_id IS NULL ORDER BY id DESC OFFSET %s LIMIT %s",
+                (namespace, project, start, limit),
+            )
+            return [_session(row) for row in await cursor.fetchall()]
+
+        found = await self._database.run(work)
+        if found is None:
+            assert project is not None
+            raise UnknownProject(project)
+        return found
+
+    async def all_sessions(self, namespace: Namespace) -> list[Session]:
+        """For the owner side: every session of a namespace, child sessions included."""
+
+        async def work(conn: Connection) -> list[Session]:
+            cursor = await conn.execute(_SELECT_SESSION + " WHERE namespace = %s", (namespace,))
+            return [_session(row) for row in await cursor.fetchall()]
+
+        return await self._database.run(work)
+
+    async def children_of(
+        self, session: SessionId, namespaces: Sequence[Namespace]
+    ) -> list[Session]:
+        """The child sessions started from a session, oldest first."""
+
+        async def work(conn: Connection) -> list[Session] | None:
+            cursor = await conn.execute(
+                "SELECT 1 FROM sessions WHERE id = %s AND namespace = ANY(%s)",
+                (session, list(namespaces)),
+            )
+            if await cursor.fetchone() is None:
+                return None
+            cursor = await conn.execute(
+                _SELECT_SESSION + " WHERE parent_id = %s AND namespace = ANY(%s) ORDER BY id",
+                (session, list(namespaces)),
+            )
+            return [_session(row) for row in await cursor.fetchall()]
+
+        found = await self._database.run(work)
+        if found is None:
+            raise UnknownSession(session)
+        return found
+
+
+_SELECT_SESSION = (
+    "SELECT id, created_at, namespace, project_id, host, machine, parent_id, host_session"
+    " FROM sessions"
+)
+
+_SELECT_PROJECT = (
+    "SELECT p.id, p.namespace, p.created_at,"
+    "       ARRAY(SELECT remote FROM project_remotes r WHERE r.project_id = p.id"
+    "              ORDER BY r.created_at, r.remote),"
+    # A folder that was later recorded for another project is no longer this one's.
+    "       ARRAY(SELECT o.machine || ': ' || o.path FROM project_roots o"
+    "              WHERE o.project_id = p.id AND NOT EXISTS ("
+    "                    SELECT 1 FROM project_roots n WHERE n.machine = o.machine"
+    "                       AND n.path = o.path AND n.id > o.id)"
+    "              ORDER BY o.id DESC)"
+    "  FROM projects p"
+)
 
 
 def _session(row: tuple[Any, ...]) -> Session:
-    id, created_at, namespace, project, host, machine = row
-    return Session(id, created_at, namespace, project, Origin(host, machine))
+    id, created_at, namespace, project, host, machine, parent, host_session = row
+    return Session(id, created_at, namespace, project, Origin(host, machine), parent, host_session)
+
+
+def _as_project(row: tuple[Any, ...]) -> Project:
+    return Project(row[0], row[1], row[2], tuple(row[3]), tuple(row[4]))
+
+
+async def _add_session(
+    conn: Connection,
+    id: SessionId,
+    namespace: Namespace,
+    project: ProjectId | None,
+    machine: str,
+    host: str,
+    host_session: str,
+    parent: SessionId | None,
+) -> None:
+    await conn.execute(
+        "INSERT INTO sessions (id, namespace, project_id, host, machine, host_session, parent_id)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+        (id, namespace, project, host, machine, host_session, parent),
+    )
+
+
+async def _place(
+    conn: Connection,
+    namespace: Namespace,
+    machine: str,
+    report: Announcement,
+    remote: Remote | None,
+    new_project: ProjectId,
+) -> ProjectId | None:
+    """The project of the repository a session was started in, added when it is new."""
+    if report.root is None:
+        return None
+    main_root = report.main_root or report.root
+    project = await _find(conn, namespace, machine, remote, main_root)
+    if project is None:
+        project = new_project
+        await conn.execute(
+            "INSERT INTO projects (id, namespace) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
+            (project, namespace),
+        )
+    if remote is not None:
+        await conn.execute(
+            "INSERT INTO project_remotes (namespace, remote, project_id)"
+            " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (namespace, remote, project),
+        )
+    for path in dict.fromkeys((report.root, main_root)):
+        if await _project_of_folder(conn, machine, path) != project:
+            await conn.execute(
+                "INSERT INTO project_roots (project_id, machine, path) VALUES (%s, %s, %s)",
+                (project, machine, path),
+            )
+    return project
 
 
 async def _project(
     conn: Connection, id: ProjectId, namespaces: Sequence[Namespace]
 ) -> Project | None:
     cursor = await conn.execute(
-        "SELECT p.id, p.namespace, p.created_at,"
-        "       ARRAY(SELECT remote FROM project_remotes r WHERE r.project_id = p.id"
-        "              ORDER BY r.created_at, r.remote)"
-        "  FROM projects p WHERE p.id = %s AND p.namespace = ANY(%s)",
-        (id, list(namespaces)),
+        _SELECT_PROJECT + " WHERE p.id = %s AND p.namespace = ANY(%s)", (id, list(namespaces))
     )
     row = await cursor.fetchone()
-    if row is None:
-        return None
-    return Project(row[0], row[1], row[2], tuple(row[3]))
+    return None if row is None else _as_project(row)
 
 
 async def _project_of_folder(conn: Connection, machine: str, path: str) -> ProjectId | None:

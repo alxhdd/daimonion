@@ -12,12 +12,16 @@ from daimonion.settings import Settings
 from daimonion.store.database import Database
 from daimonion.store.setup import (
     DATABASE_PREFIX,
+    OWNER_SUFFIX,
     AdminConnection,
     LoginPassword,
     Namespace,
     NamespaceSetup,
 )
 from daimonion.tokens import create_token
+
+# Long enough to open the owner side, and nothing like a machine's token.
+OWNER_KEY = "owner-key-for-the-tests-0123456789abcdef"
 
 
 @pytest.fixture(scope="session")
@@ -83,7 +87,8 @@ def fresh_namespace(admin: AdminConnection) -> Iterator[Callable[[], str]]:
             conn.execute(
                 sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database))
             )
-            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login)))
+            for role in (login, login + OWNER_SUFFIX):
+                conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
 @pytest.fixture
@@ -99,7 +104,7 @@ def settings(
     """Settings for a kernel with one fresh namespace, set up and ready."""
     password = LoginPassword("secret")
     namespace_setup.create_shared_store(password, password)
-    namespace = namespace_setup.create_namespace(fresh_namespace(), password).namespace
+    namespace = namespace_setup.create_namespace(fresh_namespace(), password, password).namespace
     server = conninfo_to_dict(admin.conninfo)
     return Settings(
         db_host=str(server["host"]),
@@ -107,6 +112,8 @@ def settings(
         tokens_password=password,
         registry_password=password,
         namespace_passwords={namespace: password},
+        owner_passwords={namespace: password},
+        owner_key=OWNER_KEY,
     )
 
 

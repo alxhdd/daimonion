@@ -55,6 +55,11 @@ services:
       DAIMONION_TOKENS_PASSWORD: ${DAIMONION_TOKENS_PASSWORD:-}
       DAIMONION_REGISTRY_PASSWORD: ${DAIMONION_REGISTRY_PASSWORD:-}
       DAIMONION_PERSONAL_PASSWORD: ${DAIMONION_PERSONAL_PASSWORD:-}
+      DAIMONION_PERSONAL_OWNER_PASSWORD: ${DAIMONION_PERSONAL_OWNER_PASSWORD:-}
+      # For the reading commands, which ask the kernel's owner side:
+      #   docker compose run --rm setup projects
+      DAIMONION_OWNER_KEY: ${DAIMONION_OWNER_KEY:-}
+      DAIMONION_OWNER_URL: http://kernel:8788
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,9 +73,15 @@ services:
       DAIMONION_TOKENS_PASSWORD: ${DAIMONION_TOKENS_PASSWORD:-}
       DAIMONION_REGISTRY_PASSWORD: ${DAIMONION_REGISTRY_PASSWORD:-}
       DAIMONION_PERSONAL_PASSWORD: ${DAIMONION_PERSONAL_PASSWORD:-}
+      DAIMONION_PERSONAL_OWNER_PASSWORD: ${DAIMONION_PERSONAL_OWNER_PASSWORD:-}
+      # Without a key of at least 32 characters the owner side is not opened.
+      DAIMONION_OWNER_KEY: ${DAIMONION_OWNER_KEY:-}
     ports:
       # This machine only, until there is a private network to offer it on.
       - "127.0.0.1:${DAIMONION_PORT:-8787}:8787"
+      # The owner side, for the dashboard and the command line. This machine
+      # only, always: from elsewhere it is reached through an SSH tunnel.
+      - "127.0.0.1:${DAIMONION_OWNER_PORT:-8788}:8788"
     healthcheck:
       test:
         - CMD

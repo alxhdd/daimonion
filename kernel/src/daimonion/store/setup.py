@@ -15,14 +15,19 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+# The group of the agent logins, which serve the agent side, and the group of
+# the owner logins, which serve the owner side. No login is in both.
 KERNEL_ROLE = "daimonion_kernel"
+OWNER_ROLE = "daimonion_owner"
+# An owner login is its namespace's login followed by this.
+OWNER_SUFFIX = "_owner"
 DATABASE_PREFIX = "daimonion_"
 TOKENS_LOGIN = "daimonion_tokens"
 REGISTRY_LOGIN = "daimonion_registry"
 
 # A namespace's login is the prefix and its name, so one with any of these names
-# would take over a role of Daimonion's own: the admin, the group or the two above.
-_RESERVED = {"admin", "kernel", "tokens", "registry"}
+# would take over a role of Daimonion's own: the admin, a group or the two above.
+_RESERVED = {"admin", "kernel", "owner", "tokens", "registry"}
 
 Namespace = NewType("Namespace", str)
 LoginPassword = NewType("LoginPassword", str)
@@ -38,8 +43,8 @@ class InvalidNamespaceName(ValueError):
     def __init__(self, name: str) -> None:
         super().__init__(
             f"{name!r} is not a namespace name: use 1 to 40 lower-case letters, "
-            "digits and underscores, starting with a letter, and none of "
-            + ", ".join(sorted(_RESERVED))
+            f"digits and underscores, starting with a letter, not ending in {OWNER_SUFFIX}, "
+            "and none of " + ", ".join(sorted(_RESERVED))
         )
         self.name = name
 
@@ -69,6 +74,7 @@ class NamespaceAccess:
     namespace: Namespace
     database: str
     login: str
+    owner_login: str
 
 
 @dataclass(frozen=True)
@@ -128,15 +134,22 @@ class NamespaceSetup:
             # After the logins: the migrations name both in their grants.
             _apply_migrations(conn, "shared")
 
-    def create_namespace(self, name: str, password: LoginPassword) -> NamespaceAccess:
+    def create_namespace(
+        self, name: str, password: LoginPassword, owner_password: LoginPassword
+    ) -> NamespaceAccess:
         """Create whatever the namespace still lacks, then apply its migrations.
 
         Safe to repeat: for a namespace that exists nothing is created again,
-        and a call that failed part-way is completed by calling again.
+        and a call that failed part-way is completed by calling again. A
+        namespace made before there were owner logins gains its own.
 
-        The login's password is set to the one given on every call. It comes
-        from the owner's .env file and is kept nowhere else, so changing it
-        there and calling again changes it here.
+        A namespace has two logins. The agent login serves the agent side and
+        holds what the migrations grant to KERNEL_ROLE. The owner login serves
+        the owner side and holds what they grant to OWNER_ROLE: reading.
+
+        Each login's password is set to the one given for it on every call.
+        They come from the owner's .env file and are kept nowhere else, so
+        changing one there and calling again changes it here.
 
         The server's own databases, postgres and template1, are left open on
         purpose: they hold nothing, and closing them would lock out other
@@ -145,26 +158,30 @@ class NamespaceSetup:
         namespace = _namespace(name)
         database = DATABASE_PREFIX + namespace
         login = database
+        owner_login = login + OWNER_SUFFIX
         if not password:
             raise EmptyPassword(login)
+        if not owner_password:
+            raise EmptyPassword(owner_login)
 
         with self._admin.connect() as conn:
             try:
                 _close_shared_database(conn)
-                if not _role_exists(conn, KERNEL_ROLE):
-                    conn.execute(
-                        sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(KERNEL_ROLE))
-                    )
+                _create_group_if_missing(conn, KERNEL_ROLE)
                 _create_login_if_missing(conn, login, member_of=KERNEL_ROLE)
                 _set_password(conn, login, password)
                 _create_database_if_missing(conn, database)
+                _create_group_if_missing(conn, OWNER_ROLE)
+                _create_login_if_missing(conn, owner_login, member_of=OWNER_ROLE)
+                _set_password(conn, owner_login, owner_password)
                 _close(conn, database)
                 _let_in(conn, database, login)
+                _let_in(conn, database, owner_login)
             except psycopg.Error as error:
                 raise SetupFailed(str(error).strip()) from error
 
         self.migrate(name)
-        return NamespaceAccess(namespace, database, login)
+        return NamespaceAccess(namespace, database, login, owner_login)
 
     def migrate(self, name: str) -> list[str]:
         """Apply the namespace migrations not yet applied; return their names in order.
@@ -208,7 +225,8 @@ def _apply_migrations(conn: psycopg.Connection[Any], folder: str) -> list[str]:
 
 
 def _namespace(name: str) -> Namespace:
-    if not _NAMESPACE.fullmatch(name) or name in _RESERVED:
+    # A name ending in the suffix would have another namespace's owner login as its own.
+    if not _NAMESPACE.fullmatch(name) or name in _RESERVED or name.endswith(OWNER_SUFFIX):
         raise InvalidNamespaceName(name)
     return Namespace(name)
 
@@ -238,6 +256,11 @@ def _let_in(conn: psycopg.Connection[Any], database: str, login: str) -> None:
 def _role_exists(conn: psycopg.Connection[Any], name: str) -> bool:
     found = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)).fetchone()
     return found is not None
+
+
+def _create_group_if_missing(conn: psycopg.Connection[Any], name: str) -> None:
+    if not _role_exists(conn, name):
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(name)))
 
 
 def _create_login_if_missing(
