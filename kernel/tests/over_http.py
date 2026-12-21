@@ -17,16 +17,33 @@ from daimonion.settings import Settings
 @asynccontextmanager
 async def running_kernel(settings: Settings) -> AsyncGenerator[str]:
     """A kernel on a free port, for as long as the block lasts. Yields its address."""
-    async with running_app(settings) as app:
-        server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
+    async with running_both(settings) as (agent, _):
+        yield agent
+
+
+@asynccontextmanager
+async def running_both(settings: Settings) -> AsyncGenerator[tuple[str, str]]:
+    """A kernel serving both sides, each on a free port. Yields the agent side's
+    address and the owner side's."""
+    async with running_app(settings) as running:
+        assert running.owner is not None, "these tests need an owner key in the settings"
+        servers = [
+            uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
+            for app in (running.agent, running.owner)
+        ]
         async with anyio.create_task_group() as tasks:
-            tasks.start_soon(server.serve)
+            for server in servers:
+                tasks.start_soon(server.serve)
             with anyio.fail_after(10):
-                while not server.started:
+                while not all(server.started for server in servers):
                     await anyio.sleep(0.01)
-            port = server.servers[0].sockets[0].getsockname()[1]
-            yield f"http://127.0.0.1:{port}"
-            server.should_exit = True
+            agent, owner = (
+                f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+                for server in servers
+            )
+            yield agent, owner
+            for server in servers:
+                server.should_exit = True
 
 
 async def call(

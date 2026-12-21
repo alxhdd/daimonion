@@ -1,7 +1,8 @@
 """The kernel itself: what it can do, whichever way it is reached.
 
-The tools and the hooks are two faces onto this; the dashboard and the command
-line will be others. A face works out who is calling, then calls in here.
+The memory tools and the hooks' addresses are the agent side, where outside
+agents come in; the owner side (owner.py) is where the owner comes in. Either
+works out who is calling, then calls in here.
 """
 
 import asyncio
@@ -9,11 +10,13 @@ import logging
 import uuid
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from daimonion.character import CharacterSheet, CharacterSheets
 from daimonion.consolidation import Added, Distiller, NoteConsolidator, Verdict
 from daimonion.handover import Handovers, SessionSource
+from daimonion.reading import NoReader, RawEntry
 from daimonion.store.database import Database, StoreUnavailable, storable
 from daimonion.store.memory import Memory, MemoryKind, MemoryStore, Observation
 from daimonion.store.place import Origin, ProjectId, SessionId
@@ -24,10 +27,14 @@ from daimonion.store.projects import (
     UnknownSession,
 )
 from daimonion.store.setup import Namespace
+from daimonion.store.transcripts import Received, Transcripts
 
 logger = logging.getLogger(__name__)
 
 Scope = Literal["general", "project"]
+
+# How often the kernel makes its own removals. Ticket 60 moves this to the queue.
+_SWEEP_SECONDS = 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -69,6 +76,15 @@ class Handover:
     text: str
 
 
+@dataclass(frozen=True)
+class Delivery:
+    """What an adapter sends of one session's store: where the session is, and raw entries."""
+
+    report: Announcement
+    adapter: str  # the adapter's own version
+    entries: tuple[RawEntry, ...]
+
+
 class Kernel:
     def __init__(
         self,
@@ -86,12 +102,26 @@ class Kernel:
         self._handovers = {
             name: Handovers(database, self._stores[name]) for name, database in databases.items()
         }
+        self._transcripts = {name: Transcripts(database) for name, database in databases.items()}
         # Work nobody waits for. Kept here so that it is not thrown away
         # half-done, and so that closing can wait for it.
         self._background: set[asyncio.Task[Any]] = set()
+        self._timer: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        """Begin what the kernel does by itself: catching up on the inbox, and the daily sweep.
+
+        A kernel updated with a newer reader picks up here what the older one
+        could not read.
+        """
+        self._later(self._read_everything_waiting())
+        self._timer = asyncio.get_running_loop().create_task(self._sweep_daily())
 
     async def close(self) -> None:
         """Let the work in the background finish. Call before the databases are closed."""
+        if self._timer is not None:
+            self._timer.cancel()
+            await asyncio.gather(self._timer, return_exceptions=True)
         if self._background:
             await asyncio.gather(*self._background, return_exceptions=True)
 
@@ -187,6 +217,57 @@ class Kernel:
             session.project,
             _handover_text(session.namespace, session.id, session.project, sheet, memories),
         )
+
+    async def transcript_delivered(
+        self, namespace: Namespace, machine: str, delivery: Delivery
+    ) -> Received:
+        """An adapter sent part of a session's store: put it in the inbox, then read it.
+
+        A session the kernel has never heard of is added here. Storing what
+        arrived does not wait for reading it: the reading is started and left.
+        """
+        session = await self._registry.announce(namespace, machine, delivery.report)
+        received = await self._transcripts[session.namespace].receive(
+            session.id,
+            session.project,
+            Origin(delivery.report.host, machine),
+            session.parent,
+            delivery.entries,
+        )
+        self._later(self._read(session.namespace, session.id))
+        return received
+
+    async def sweep(self, now: datetime | None = None) -> int:
+        """Empty old raw entries and remove discarded output, in every namespace."""
+        touched = 0
+        for transcripts in self._transcripts.values():
+            touched += await transcripts.sweep(now or datetime.now(UTC))
+        return touched
+
+    async def _read(self, namespace: Namespace, session: SessionId) -> None:
+        try:
+            await self._transcripts[namespace].read_waiting(session)
+        except NoReader as error:
+            # The entries stay in the inbox until a kernel that has one starts.
+            logger.warning("session %s is not read: %s", session, error)
+
+    async def _read_everything_waiting(self) -> None:
+        for namespace, transcripts in self._transcripts.items():
+            for session in await transcripts.unread():
+                try:
+                    await self._read(namespace, session)
+                except StoreUnavailable:
+                    logger.warning("session %s could not be read just now", session)
+
+    async def _sweep_daily(self) -> None:
+        while True:
+            try:
+                touched = await self.sweep()
+                if touched:
+                    logger.info("the sweep emptied or removed %s rows", touched)
+            except StoreUnavailable:
+                logger.warning("the sweep could not reach a database; it runs again tomorrow")
+            await asyncio.sleep(_SWEEP_SECONDS)
 
     def _later(self, work: Coroutine[Any, Any, Any]) -> None:
         """Start work that nobody waits for.

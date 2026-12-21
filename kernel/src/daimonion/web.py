@@ -1,7 +1,8 @@
-"""The web application: every way into the running kernel over HTTP, and the token check in front.
+"""The agent side: every way an outside agent reaches the running kernel, behind the token check.
 
-Three things are served: the tools, at /mcp; the addresses the adapter's hooks
-call, under /hooks; and /health. Everything but /health needs a machine's token.
+Three things are served: the memory tools, at /mcp; the addresses the adapter's
+hooks call, under /hooks; and /health. Everything but /health needs a machine's
+token. The owner side is another application, on another port (owner.py).
 """
 
 from mcp.server.mcpserver import MCPServer

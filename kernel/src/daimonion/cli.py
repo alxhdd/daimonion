@@ -1,4 +1,4 @@
-"""The owner's command line: set up, make and revoke tokens, and start the kernel."""
+"""The owner's command line: set up, make and revoke tokens, read back, and start the kernel."""
 
 import argparse
 import asyncio
@@ -8,17 +8,26 @@ import sys
 import uvicorn
 from psycopg.errors import UndefinedTable
 
+from daimonion import console
 from daimonion.character import SheetTooLong, read_character, set_character
 from daimonion.service import running_app
-from daimonion.settings import NAMESPACES, MissingSetting, read_admin, read_settings
+from daimonion.settings import (
+    NAMESPACES,
+    MissingSetting,
+    read_admin,
+    read_owner_port,
+    read_settings,
+)
 from daimonion.store.database import StoreUnavailable
 from daimonion.store.setup import (
     DatabaseUnavailable,
     EmptyPassword,
     MigrationFailed,
+    Namespace,
     NamespaceSetup,
     SetupFailed,
 )
+from daimonion.store.transcripts import read_output_setting, set_output_setting
 from daimonion.tokens import MachineHasToken, create_token, revoke_token
 
 
@@ -31,6 +40,10 @@ def main() -> None:
     serve = commands.add_parser("serve", help="start the kernel")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8787)
+    # The owner side has a port of its own and is offered to this server only.
+    # Inside a container that is 0.0.0.0, with the port published to 127.0.0.1.
+    serve.add_argument("--owner-host", default="127.0.0.1")
+    serve.add_argument("--owner-port", type=int, default=None)
 
     token = commands.add_parser("token", help="make or revoke a machine's token")
     actions = token.add_subparsers(dest="action", required=True)
@@ -45,12 +58,48 @@ def main() -> None:
     change.add_argument("--voice", help="how it speaks, in a few lines")
     change.add_argument("--instructions", help="how to work with you, whatever the task")
 
+    # What the owner side answers, for the console as for the dashboard.
+    def reading(name: str, text: str) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--namespace", default="personal")
+        return command
+
+    reading("projects", "list a namespace's projects")
+    sessions = reading("sessions", "list a project's sessions")
+    sessions.add_argument("project", help="a project's id, or none for outside any repository")
+    sessions.add_argument("--from", dest="start", type=int, default=0)
+    transcript = reading("transcript", "show a session's transcript")
+    transcript.add_argument("session", help="a session's id")
+    transcript.add_argument("--from", dest="start", type=int, default=0)
+    reading("output", "show one tool output").add_argument("call", help="a tool call's id")
+
+    output = commands.add_parser("tool-output", help="show or change what tool output is kept")
+    setting = output.add_subparsers(dest="action", required=True)
+    setting.add_parser("show", help="print the setting as it is now").add_argument(
+        "--namespace", default="personal"
+    )
+    keep = setting.add_parser("set", help="change the parts named; the others stay as they are")
+    keep.add_argument("--namespace", default="personal")
+    keep.add_argument("--keep", choices=["all", "what-matters", "none"])
+    keep.add_argument("--limit", type=int, metavar="BYTES", help="always kept up to this size")
+
     arguments = parser.parse_args()
     try:
         if arguments.command == "setup":
             _setup()
         elif arguments.command == "serve":
-            asyncio.run(_serve(arguments.host, arguments.port))
+            owner_port = arguments.owner_port or read_owner_port()
+            asyncio.run(_serve(arguments.host, arguments.port, arguments.owner_host, owner_port))
+        elif arguments.command == "projects":
+            _print(console.show_projects(arguments.namespace))
+        elif arguments.command == "sessions":
+            _print(console.show_sessions(arguments.namespace, arguments.project, arguments.start))
+        elif arguments.command == "transcript":
+            _print(console.show_transcript(arguments.namespace, arguments.session, arguments.start))
+        elif arguments.command == "output":
+            _print(console.show_output(arguments.namespace, arguments.call))
+        elif arguments.command == "tool-output":
+            _tool_output(arguments)
         elif arguments.command == "character":
             if arguments.action == "set":
                 set_character(read_admin(), arguments.name, arguments.voice, arguments.instructions)
@@ -68,6 +117,7 @@ def main() -> None:
         SetupFailed,
         SheetTooLong,
         StoreUnavailable,
+        console.OwnerSideRefused,
     ) as error:
         sys.exit(f"daimonion: {error}")
     except UndefinedTable:
@@ -79,8 +129,31 @@ def _setup() -> None:
     setup = NamespaceSetup(read_admin())
     setup.create_shared_store(settings.tokens_password, settings.registry_password)
     for namespace, password in settings.namespace_passwords.items():
-        setup.create_namespace(namespace, password)
+        setup.create_namespace(namespace, password, settings.owner_passwords[namespace])
         print(f"The namespace {namespace} is ready.")
+
+
+def _print(lines: list[str]) -> None:
+    print("\n".join(lines))
+
+
+def _tool_output(arguments: argparse.Namespace) -> None:
+    namespace = Namespace(arguments.namespace)
+    if namespace not in NAMESPACES:
+        sys.exit(f"daimonion: this instance has no namespace {namespace}")
+    if arguments.action == "set":
+        if arguments.limit is not None and arguments.limit < 0:
+            sys.exit("daimonion: the limit is a number of bytes, 0 or more")
+        keep = arguments.keep.replace("-", "_") if arguments.keep else None
+        set_output_setting(read_admin(), namespace, keep, arguments.limit)
+    setting = read_output_setting(read_admin(), namespace)
+    said = {
+        "all": "everything is kept",
+        "what_matters": f"output over {setting.limit} bytes is discarded after 30 days",
+        "none": "no output is stored",
+    }
+    print(f"Tool output in {namespace}: {setting.keep.replace('_', '-')} ({said[setting.keep]}).")
+    print(f"Limit: {setting.limit} bytes.")
 
 
 def _show_character() -> None:
@@ -106,7 +179,32 @@ def _revoke_token(machine: str) -> None:
     print(f"The token for {machine} no longer works.")
 
 
-async def _serve(host: str, port: int) -> None:
+async def _serve(host: str, port: int, owner_host: str, owner_port: int) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    async with running_app(read_settings()) as app:
-        await uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_config=None)).serve()
+    async with running_app(read_settings()) as running:
+        agent = uvicorn.Server(uvicorn.Config(running.agent, host=host, port=port, log_config=None))
+        if running.owner is None:
+            await agent.serve()
+            return
+        owner = uvicorn.Server(
+            uvicorn.Config(running.owner, host=owner_host, port=owner_port, log_config=None)
+        )
+        await serve_together(agent, owner)
+
+
+async def serve_together(*servers: uvicorn.Server) -> None:
+    """Run several servers in one process until one of them stops, then stop the rest.
+
+    Each server listens for the signal that ends the process, and only the
+    last one to start is sure to hear it. So nothing is left to that: when
+    any one stops, for whatever reason, the others are told to.
+    """
+
+    async def serve(server: uvicorn.Server) -> None:
+        try:
+            await server.serve()
+        finally:
+            for other in servers:
+                other.should_exit = True
+
+    await asyncio.gather(*(serve(server) for server in servers))
