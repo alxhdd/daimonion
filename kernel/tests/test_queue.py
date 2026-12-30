@@ -15,11 +15,14 @@ import pytest
 from daimonion.queue import (
     BACKOFF_SECONDS,
     LEASE_SECONDS,
+    QUEUE_DAYS,
     STUCK_SECONDS,
+    ItemNotRemovable,
     Job,
     Queue,
     UnknownItem,
     Works,
+    remove_item,
 )
 from daimonion.settings import Settings
 from daimonion.store.database import Connection, Database, StoreUnavailable
@@ -356,25 +359,136 @@ async def test_a_released_item_is_due_at_once_and_the_attempt_is_not_counted(
     assert (await queue.listing(10)).running[0].claimed_by == "w2"
 
 
-async def test_the_agent_login_cannot_remove_an_item_and_the_owner_login_cannot_change_one(
+async def test_the_agent_login_cannot_change_what_an_item_is_and_the_owner_login_changes_nothing(
     queue: Queue, database: Database, settings: Settings, namespace: Namespace
 ) -> None:
     id = await queue.add("greet")
 
-    async def remove(conn: Connection) -> None:
-        await conn.execute("DELETE FROM queue_items WHERE id = %s", (id,))
-
     async def become_another_kind(conn: Connection) -> None:
         await conn.execute("UPDATE queue_items SET kind = 'sweep' WHERE id = %s", (id,))
 
-    for forbidden in (remove, become_another_kind):
-        with pytest.raises(StoreUnavailable):
-            await database.run(forbidden)
+    with pytest.raises(StoreUnavailable):
+        await database.run(become_another_kind)
 
     with psycopg.connect(settings.owner_conninfo(namespace)) as owner:
         assert owner.execute("SELECT kind FROM queue_items").fetchall() == [("greet",)]
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            owner.execute("UPDATE queue_items SET state = 'done'")
+        for forbidden in ("UPDATE queue_items SET state = 'done'", "DELETE FROM queue_items"):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), owner.transaction():
+                owner.execute(forbidden)
+
+
+async def test_a_clean_run_is_removed_after_thirty_days_and_anything_else_stays(
+    queue: Queue, namespace: Namespace, clock: Clock
+) -> None:
+    async def gives_up(job: Job) -> None:
+        raise RuntimeError("never works")
+
+    works = Works()
+    works.register("clean", Ran())
+    works.register("second_try", Ran(failures=1))
+    works.register("gives_up", gives_up, attempts=1)
+    works.register("read", Ran())
+
+    clean = await queue.add("clean")
+    second_try = await queue.add("second_try")
+    gave_up = await queue.add("gives_up")
+    assert await works.drain(queue, namespace) == 3
+    clock.forward(BACKOFF_SECONDS)
+    assert await works.drain(queue, namespace) == 1
+    # And one that lost a race: replaced by a newer item for the same key.
+    await queue.add("read", key="session-1")
+    raced = await queue.claim("w1", works)
+    assert raced is not None
+    newer = await queue.add("read", key="session-1")
+    assert await queue.failed(raced.id, "w1", "boom", 5) == "replaced"
+    assert await works.drain(queue, namespace) == 1
+
+    # What did not run cleanly is listed for the owner, each with what went wrong.
+    listing = await queue.listing(10)
+    assert [line.id for line in listing.failed] == [gave_up]
+    assert {line.id: (line.state, line.error) for line in listing.unclean} == {
+        second_try: ("done", "RuntimeError: made-up failure"),
+        raced.id: ("replaced", "boom"),
+    }
+
+    async def held() -> set[object]:
+        ids = (clean, second_try, gave_up, raced.id, newer)
+        found: set[object] = set()
+        for id in ids:
+            try:
+                await queue.tree(id)
+                found.add(id)
+            except UnknownItem:
+                pass
+        return found
+
+    clock.forward(QUEUE_DAYS * 86400 - 60)
+    assert await queue.sweep() == 0
+    clock.forward(120)
+    # The two clean runs go. The retried, the failed and the replaced stay, however old.
+    assert await queue.sweep() == 2
+    assert await held() == {second_try, gave_up, raced.id}
+    clock.forward(365 * 86400)
+    assert await queue.sweep() == 0
+    assert await held() == {second_try, gave_up, raced.id}
+
+
+async def test_a_tree_is_kept_whole_while_any_part_of_it_is_kept(
+    queue: Queue, namespace: Namespace, clock: Clock
+) -> None:
+    async def parent(job: Job) -> None:
+        await job.add("clean_child")
+        await job.add("failing_child")
+
+    async def fails(job: Job) -> None:
+        raise RuntimeError("never works")
+
+    works = Works()
+    works.register("parent", parent)
+    works.register("clean_child", Ran())
+    works.register("failing_child", fails, attempts=1)
+    root = await queue.add("parent")
+    assert await works.drain(queue, namespace) == 3
+
+    clock.forward(QUEUE_DAYS * 86400 + 60)
+    # The clean child goes. The parent ran cleanly too, but still has the failed child beneath it.
+    assert await queue.sweep() == 1
+    assert [line.kind for line in await queue.tree(root)] == ["parent", "failing_child"]
+
+
+async def test_the_owner_removes_what_did_not_run_cleanly_and_nothing_else(
+    admin: AdminConnection, queue: Queue, namespace: Namespace, clock: Clock
+) -> None:
+    async def parent(job: Job) -> None:
+        await job.add("child")
+        raise RuntimeError("after adding a child")
+
+    works = Works()
+    works.register("parent", parent, attempts=1)
+    works.register("child", Ran(failures=5), attempts=1)
+    works.register("clean", Ran())
+    root = await queue.add("parent")
+    clean = await queue.add("clean")
+    assert await works.drain(queue, namespace) == 3
+    waiting = await queue.add("clean", at=clock.now + timedelta(hours=1))
+    (_, child) = await queue.tree(root)
+
+    def remove(id: object) -> str:
+        return remove_item(admin, namespace, id).state  # pyright: ignore[reportArgumentType]
+
+    # Not what is still to run, not a clean run, not an item with others beneath it.
+    for id, why in ((waiting, "has not finished"), (clean, "ran cleanly"), (root, "beneath it")):
+        with pytest.raises(ItemNotRemovable, match=why):
+            await asyncio.to_thread(remove, id)
+    with pytest.raises(UnknownItem):
+        await asyncio.to_thread(remove, uuid.uuid7())
+
+    # The failed child, then the failed parent it was beneath.
+    assert await asyncio.to_thread(remove, child.id) == "failed"
+    assert await asyncio.to_thread(remove, root) == "failed"
+    assert (await queue.listing(10)).failed == []
+    with pytest.raises(UnknownItem):
+        await queue.tree(root)
 
 
 async def test_an_older_namespace_gains_the_queue(

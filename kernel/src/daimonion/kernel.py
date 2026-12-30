@@ -281,8 +281,10 @@ class Kernel:
         await self._handovers[job.namespace].refresh()
 
     async def _sweep(self, job: Job) -> None:
-        """Empty old raw entries and remove discarded output, in the job's namespace."""
+        """The removals the kernel makes by itself, in the job's namespace."""
         touched = await self._transcripts[job.namespace].sweep(datetime.now(UTC))
+        # The queue's own finished items, by the same rule of thirty days.
+        touched += await job.queue.sweep()
         if touched:
             logger.info("the sweep of %s emptied or removed %s rows", job.namespace, touched)
 

@@ -6,12 +6,14 @@ import contextlib
 import logging
 import signal
 import sys
+import uuid
 
 import uvicorn
 from psycopg.errors import UndefinedTable
 
 from daimonion import console
 from daimonion.character import SheetTooLong, read_character, set_character
+from daimonion.queue import ItemId, ItemNotRemovable, UnknownItem, remove_item
 from daimonion.service import running_app, running_worker
 from daimonion.settings import (
     NAMESPACES,
@@ -85,6 +87,11 @@ def main() -> None:
 
     queue = reading("queue", "list what is queued, running, failed and stuck")
     queue.add_argument("item", nargs="?", help="an item's id, to show the tree it belongs to")
+    queue.add_argument(
+        "--remove",
+        action="store_true",
+        help="remove the item named: one that failed, was replaced, or was done after an error",
+    )
 
     output = commands.add_parser("tool-output", help="show or change what tool output is kept")
     setting = output.add_subparsers(dest="action", required=True)
@@ -108,7 +115,9 @@ def main() -> None:
         elif arguments.command == "worker":
             asyncio.run(_work())
         elif arguments.command == "queue":
-            if arguments.item:
+            if arguments.remove:
+                _remove_item(arguments)
+            elif arguments.item:
                 _print(console.show_queue_tree(arguments.namespace, arguments.item))
             else:
                 _print(console.show_queue(arguments.namespace))
@@ -133,6 +142,8 @@ def main() -> None:
     except (
         DatabaseUnavailable,
         EmptyPassword,
+        ItemNotRemovable,
+        UnknownItem,
         MachineHasToken,
         MigrationFailed,
         MissingSetting,
@@ -176,6 +187,18 @@ def _tool_output(arguments: argparse.Namespace) -> None:
     }
     print(f"Tool output in {namespace}: {setting.keep.replace('_', '-')} ({said[setting.keep]}).")
     print(f"Limit: {setting.limit} bytes.")
+
+
+def _remove_item(arguments: argparse.Namespace) -> None:
+    namespace = Namespace(arguments.namespace)
+    if namespace not in NAMESPACES:
+        sys.exit(f"daimonion: this instance has no namespace {namespace}")
+    try:
+        item = ItemId(uuid.UUID(arguments.item or ""))
+    except ValueError:
+        sys.exit("daimonion: --remove needs the id of one item")
+    removed = remove_item(read_admin(), namespace, item)
+    print(f"Removed item {removed.id} ({removed.kind}, {removed.state}).")
 
 
 def _show_character() -> None:

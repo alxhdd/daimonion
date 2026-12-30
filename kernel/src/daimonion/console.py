@@ -100,6 +100,7 @@ def show_queue(namespace: str) -> list[str]:
         ("Running", "running"),
         ("Queued", "queued"),
         ("Failed", "failed"),
+        ("Finished, not cleanly", "unclean"),
     ):
         items = answer[group]
         lines.append(f"{title}: {len(items) or 'none'}")
@@ -132,7 +133,7 @@ def _item_line(item: dict[str, Any]) -> str:
     state = item["state"]
     if state == "pending":
         line += f"  due {item['run_at']}"
-    elif state == "running":
+    elif state == "running" and item["claimed_by"]:
         line += f"  running on {item['claimed_by']}"
     else:
         line += f"  {state} {item['finished_at']}"

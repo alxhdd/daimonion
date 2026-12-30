@@ -7,6 +7,9 @@ no face waits for it. The queue is a table in the namespace's own database. An
 item added inside a transaction is stored with everything else that
 transaction stores, or not at all.
 
+An item that ran cleanly is removed 30 days after it finished. One that did
+not stays until the owner has looked at it and removes it.
+
 An item may be run more than once: a worker can die after doing the work and
 before saying so. Every handler must therefore be safe to repeat.
 """
@@ -23,7 +26,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from daimonion.store.database import Connection, Database
-from daimonion.store.setup import Namespace
+from daimonion.store.setup import DATABASE_PREFIX, AdminConnection, Namespace
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,9 @@ BACKOFF_SECONDS = 30
 BACKOFF_LIMIT_SECONDS = 3600
 # A pending item this long past its start time counts as stuck.
 STUCK_SECONDS = 300
+# How long an item that ran cleanly is kept after it finished: the same as a
+# transcript's raw copy.
+QUEUE_DAYS = 30
 # The key of the one pending item a daily kind has.
 DAILY_KEY = "daily"
 
@@ -55,6 +61,10 @@ Clock = Callable[[], datetime]
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+class ItemNotRemovable(Exception):
+    """The item is not one the owner removes: it is still to run, ran cleanly, or has children."""
 
 
 class UnknownItem(Exception):
@@ -101,6 +111,8 @@ class Listing:
     queued: list[ItemLine]
     running: list[ItemLine]
     failed: list[ItemLine]
+    # Finished, but not cleanly: replaced, or done after a try that went wrong.
+    unclean: list[ItemLine]
 
     @property
     def stuck(self) -> list[ItemLine]:
@@ -273,7 +285,8 @@ class Queue:
 
         async def work(conn: Connection) -> bool:
             cursor = await conn.execute(
-                "UPDATE queue_items SET state = 'done', finished_at = %s, error = NULL,"
+                # The error of an earlier try stays: it is what marks the run as not clean.
+                "UPDATE queue_items SET state = 'done', finished_at = %s,"
                 "   claimed_by = NULL, claim_until = NULL"
                 " WHERE id = %s AND state = 'running' AND claimed_by = %s",
                 (now, item, worker),
@@ -310,7 +323,7 @@ class Queue:
         await self._database.run(work)
 
     async def listing(self, limit: int) -> Listing:
-        """What is queued, running and failed, with the stuck ones marked.
+        """What is queued, running, failed and otherwise not clean, with the stuck ones marked.
 
         Stuck: running with a claim that ran out (its worker is gone and no
         other has taken it yet), or pending and more than STUCK_SECONDS past
@@ -319,17 +332,21 @@ class Queue:
         now = self._clock()
 
         async def work(conn: Connection) -> Listing:
-            async def lines(state: LiteralString, order: LiteralString) -> list[ItemLine]:
+            async def lines(where: LiteralString, order: LiteralString) -> list[ItemLine]:
                 cursor = await conn.execute(
-                    f"SELECT {_LINE} FROM queue_items WHERE state = %s ORDER BY {order} LIMIT %s",  # noqa: S608
-                    (state, limit),
+                    f"SELECT {_LINE} FROM queue_items WHERE {where} ORDER BY {order} LIMIT %s",  # noqa: S608
+                    (limit,),
                 )
                 return [_line(row, now) for row in await cursor.fetchall()]
 
+            newest_first = "finished_at DESC, id DESC"
             return Listing(
-                queued=await lines("pending", "run_at, id"),
-                running=await lines("running", "claimed_at, id"),
-                failed=await lines("failed", "finished_at DESC, id DESC"),
+                queued=await lines("state = 'pending'", "run_at, id"),
+                running=await lines("state = 'running'", "claimed_at, id"),
+                failed=await lines("state = 'failed'", newest_first),
+                unclean=await lines(
+                    "state = 'replaced' OR (state = 'done' AND error IS NOT NULL)", newest_first
+                ),
             )
 
         return await self._database.run(work)
@@ -362,9 +379,63 @@ class Queue:
             raise UnknownItem(item)
         return lines
 
+    async def sweep(self) -> int:
+        """Remove the items that ran cleanly and finished more than QUEUE_DAYS ago.
+
+        Returns how many were removed. Clean means done with no try that went
+        wrong. A failed or replaced item, and one that was done only after an
+        error, is never removed here. Nor is an item that still has items
+        beneath it, so a tree is kept whole for as long as any part of it is.
+        """
+        before = self._clock() - timedelta(days=QUEUE_DAYS)
+
+        async def work(conn: Connection) -> int:
+            removed = 0
+            # A parent can go once its children have, so this is asked again
+            # until nothing more goes.
+            while True:
+                cursor = await conn.execute(
+                    "DELETE FROM queue_items q"
+                    " WHERE state = 'done' AND error IS NULL AND finished_at < %s"
+                    "   AND NOT EXISTS (SELECT 1 FROM queue_items c WHERE c.parent = q.id)",
+                    (before,),
+                )
+                if cursor.rowcount <= 0:
+                    return removed
+                removed += cursor.rowcount
+
+        return await self._database.run(work)
+
     def notifications(self) -> AsyncGenerator[None]:
         """Yields whenever something was added to this queue."""
         return self._database.notifications(QUEUE_CHANNEL)
+
+
+def remove_item(admin: AdminConnection, namespace: Namespace, item: ItemId) -> ItemLine:
+    """The owner removes an item that did not run cleanly, having looked at it.
+
+    Run from the command line as the admin, never by the kernel. Only what the
+    sweep leaves behind can be removed here: a failed or replaced item, or one
+    done after an error. Returns the line of what was removed.
+    """
+    with admin.connect(DATABASE_PREFIX + namespace) as conn, conn.transaction():
+        row = conn.execute(
+            f"SELECT {_LINE} FROM queue_items WHERE id = %s FOR UPDATE",  # noqa: S608
+            (item,),
+        ).fetchone()
+        if row is None:
+            raise UnknownItem(item)
+        line = _line(row, utc_now())
+        if line.state in ("pending", "running"):
+            raise ItemNotRemovable(f"item {item} is {line.state}: it has not finished")
+        if line.state == "done" and line.error is None:
+            raise ItemNotRemovable(
+                f"item {item} ran cleanly: it goes by itself {QUEUE_DAYS} days after it finished"
+            )
+        if conn.execute("SELECT 1 FROM queue_items WHERE parent = %s LIMIT 1", (item,)).fetchone():
+            raise ItemNotRemovable(f"item {item} still has items beneath it: remove those first")
+        conn.execute("DELETE FROM queue_items WHERE id = %s", (item,))
+        return line
 
 
 async def _held(conn: Connection, item: ItemId, worker: str) -> int | None:

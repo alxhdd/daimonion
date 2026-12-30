@@ -1,8 +1,12 @@
 -- Namespace database, migration 0004: the queue.
 --
 -- Anything slow the kernel does is a row here. A face adds the row in the same
--- transaction as what caused it, and a worker process runs it later. Rows are
--- never removed: done and failed items stay as the record of what was run.
+-- transaction as what caused it, and a worker process runs it later.
+--
+-- An item that ran cleanly is removed by the daily sweep 30 days after it
+-- finished, as a transcript's raw copy is. One that did not (failed, replaced,
+-- or done only after a try that went wrong) stays until the owner has looked
+-- at it and removes it.
 
 CREATE TABLE queue_items (
     -- Made by the kernel before the row is sent, so adding is safe to repeat.
@@ -27,7 +31,8 @@ CREATE TABLE queue_items (
     claimed_at  timestamptz,
     claim_until timestamptz,
     finished_at timestamptz,
-    -- What the last failed try said, in one line.
+    -- What the last try that went wrong said, in one line. Kept when a later
+    -- try succeeds: an item with an error here did not run cleanly.
     error       text,
     CHECK ((state = 'running') = (claimed_by IS NOT NULL AND claim_until IS NOT NULL))
 );
@@ -43,10 +48,13 @@ CREATE INDEX queue_running ON queue_items (kind, key) WHERE state = 'running';
 CREATE INDEX queue_failed ON queue_items (finished_at) WHERE state = 'failed';
 CREATE INDEX queue_children ON queue_items (parent) WHERE parent IS NOT NULL;
 
+-- What the sweep asks for: the finished items, the oldest first.
+CREATE INDEX queue_finished ON queue_items (finished_at) WHERE state = 'done';
+
 -- The agent logins add items and move them through their states. What an item
--- is (its kind, its parent, when it was made) cannot be changed, and no row
--- can be removed.
-GRANT SELECT, INSERT,
+-- is (its kind, its parent, when it was made) cannot be changed. They may
+-- remove rows, which only the sweep does, and only clean ones.
+GRANT SELECT, INSERT, DELETE,
       UPDATE (payload, run_at, state, attempts, claimed_by, claimed_at, claim_until,
               finished_at, error)
     ON queue_items TO daimonion_kernel;

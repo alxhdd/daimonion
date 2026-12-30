@@ -491,5 +491,6 @@ async def test_the_console_lists_the_queue_and_an_items_tree(
             "Queued: 1",
             f"  {sweep['id']}  sweep [daily]  due {sweep['run_at']}",
             "Failed: none",
+            "Finished, not cleanly: none",
         ]
         assert tree == [f"{sweep['id']}  sweep [daily]  due {sweep['run_at']}"]

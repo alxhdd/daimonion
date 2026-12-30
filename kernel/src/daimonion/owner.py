@@ -171,13 +171,14 @@ class OwnerSide:
         return {"call": str(output.call), "size": output.size, "body": output.body}
 
     async def queue(self, namespace: str) -> Json:
-        """What the namespace's queue holds that is not done: queued, running, failed, stuck."""
+        """What the queue holds that is still to run, or did not run cleanly."""
         name, _ = self._namespace(namespace)
         listing = await self._queues[name].listing(LIST_LIMIT)
         return {
             "queued": [_item(line) for line in listing.queued],
             "running": [_item(line) for line in listing.running],
             "failed": [_item(line) for line in listing.failed],
+            "unclean": [_item(line) for line in listing.unclean],
             "stuck": [_item(line) for line in listing.stuck],
         }
 
