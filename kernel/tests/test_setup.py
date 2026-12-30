@@ -51,6 +51,7 @@ def test_creating_again_changes_nothing(
             ("0001_notes_and_memories.sql",),
             ("0002_projects_and_handovers.sql",),
             ("0003_transcripts.sql",),
+            ("0004_queue.sql",),
         ]
 
 

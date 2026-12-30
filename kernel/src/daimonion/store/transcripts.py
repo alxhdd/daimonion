@@ -15,7 +15,7 @@ setting. The record of the call stays whatever happens to its output.
 import hashlib
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal, NewType
@@ -150,11 +150,14 @@ class Transcripts:
         origin: Origin,
         parent: SessionId | None,
         entries: Sequence[RawEntry],
+        also: Callable[[Connection], Awaitable[None]] | None = None,
     ) -> Received:
         """Put raw entries into the inbox, together or not at all.
 
         An entry whose file and key are already held for the session is
-        ignored. `parent` is given for a child session.
+        ignored. `parent` is given for a child session. `also` is run in the
+        same transaction: what it stores is stored with the entries or not at
+        all.
         """
         rows: list[tuple[Any, ...]] = []
         for entry in entries:
@@ -182,6 +185,8 @@ class Transcripts:
                     rows,
                 )
                 stored = max(cursor.rowcount, 0)
+            if also is not None:
+                await also(conn)
             return Received(session, stored, len(rows) - stored)
 
         return await self._database.run(work)
