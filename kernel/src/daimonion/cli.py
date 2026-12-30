@@ -32,7 +32,7 @@ from daimonion.store.setup import (
     SetupFailed,
 )
 from daimonion.store.transcripts import read_output_setting, set_output_setting
-from daimonion.supervisor import Supervisor, parent_gone
+from daimonion.supervisor import AlreadyRunning, Supervisor, only_one, parent_gone
 from daimonion.tokens import MachineHasToken, create_token, revoke_token
 
 
@@ -140,6 +140,7 @@ def main() -> None:
         else:
             _revoke_token(arguments.machine)
     except (
+        AlreadyRunning,
         DatabaseUnavailable,
         EmptyPassword,
         ItemNotRemovable,
@@ -243,7 +244,11 @@ def _supervise(arguments: argparse.Namespace) -> int:
         *("--owner-host", arguments.owner_host),
         *("--owner-port", str(arguments.owner_port or read_owner_port())),
     ]
-    return Supervisor({"faces": faces, "worker": [*python, "worker"]}).run()
+    # One supervisor per agent port: a second `serve` for the same port is
+    # refused here, before it starts anything. Another instance on this
+    # machine, on ports of its own, is not in the way.
+    with only_one(f"port-{arguments.port}"):
+        return Supervisor({"faces": faces, "worker": [*python, "worker"]}).run()
 
 
 async def _serve(host: str, port: int, owner_host: str, owner_port: int) -> None:

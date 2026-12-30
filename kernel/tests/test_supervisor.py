@@ -9,11 +9,15 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from daimonion.supervisor import AlreadyRunning, only_one
 
 # Starts the supervisor with the children given as JSON, and a short wait before killing.
 _SUPERVISE = """
@@ -120,3 +124,39 @@ def test_a_child_whose_supervisor_is_killed_stops_by_itself(
     process.kill()
     process.wait()
     _until(lambda: not _alive(watchful), "the child outlived its supervisor")
+
+
+# Takes the lock for the name given, says so, and holds it until it is killed.
+_HOLD = """
+import sys, time
+from daimonion.supervisor import only_one
+with only_one(sys.argv[1]):
+    print("held", flush=True)
+    time.sleep(60)
+"""
+
+
+def test_a_second_supervisor_for_the_same_name_is_refused_until_the_first_is_gone() -> None:
+    name = "test-" + uuid.uuid4().hex[:8]
+    first = subprocess.Popen([sys.executable, "-c", _HOLD, name], stdout=subprocess.PIPE)
+    try:
+        assert first.stdout is not None and first.stdout.readline() == b"held\n"
+
+        with pytest.raises(AlreadyRunning, match=f"process {first.pid}"), only_one(name):
+            pass
+        # Another name, such as another port, is not in the way.
+        with only_one(name + "-other"):
+            pass
+
+        # Killed outright, with no chance to tidy up: the lock is free at once.
+        first.kill()
+        first.wait()
+        with only_one(name):
+            # And while it is held here, it is held.
+            second = subprocess.run([sys.executable, "-c", _HOLD, name], capture_output=True)
+            assert second.returncode != 0 and b"AlreadyRunning" in second.stderr
+    finally:
+        first.kill()
+        first.wait()
+        for file in Path(tempfile.gettempdir()).glob(f"daimonion-{name}*.lock"):
+            file.unlink()

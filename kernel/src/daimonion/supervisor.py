@@ -9,14 +9,18 @@ can bring it down.
 """
 
 import asyncio
+import fcntl
 import logging
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import FrameType
 
 logger = logging.getLogger(__name__)
@@ -41,6 +45,47 @@ class _Child:
     wait: float = _FIRST_WAIT
     # When it may be started: at once the first time, after a wait later.
     due: float = 0.0
+
+
+class AlreadyRunning(Exception):
+    def __init__(self, name: str, holder: str) -> None:
+        by = f" (process {holder})" if holder else ""
+        super().__init__(f"a supervisor for {name} is already running{by}; stop it first")
+        self.name = name
+
+
+@contextmanager
+def only_one(name: str) -> Generator[None]:
+    """Hold the lock for `name` for as long as the block lasts, or raise AlreadyRunning.
+
+    This is what makes the supervisor the only one: a second `daimonion serve`
+    for the same name is refused before it starts anything.
+
+    The lock is the operating system's, on a file in the temporary folder. It
+    belongs to the open file, not to what is written in it, so it is let go
+    the moment this process ends, however it ends. A crash leaves the file
+    behind and the lock free.
+    """
+    path = Path(tempfile.gettempdir()) / f"daimonion-{name}.lock"
+    # "a+": made if missing, and never emptied by merely opening it, since the
+    # process that holds the lock has written its id there.
+    with path.open("a+") as file:
+        try:
+            # Exclusive, and without waiting: if another process holds it, fail now.
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            file.seek(0)
+            raise AlreadyRunning(name, file.read().strip()) from None
+        # Ours. Say who holds it, for the message a second start gets.
+        file.seek(0)
+        file.truncate()
+        file.write(str(os.getpid()))
+        file.flush()
+        # The children do not inherit this file: Popen closes every file but
+        # the standard three in a child. Otherwise a child that outlived the
+        # supervisor would keep the lock held.
+        yield
+    # Leaving the `with` closes the file, and closing it lets the lock go.
 
 
 class Supervisor:
