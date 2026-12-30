@@ -94,6 +94,9 @@ services:
     depends_on:
       setup:
         condition: service_completed_successfully
+    # Longer than Docker's ten seconds: on a stop the worker lets what it is
+    # running finish, and the supervisor waits for it before it ends.
+    stop_grace_period: 45s
     restart: unless-stopped
 
 volumes:

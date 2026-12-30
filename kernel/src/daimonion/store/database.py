@@ -1,10 +1,12 @@
 """One database as the running kernel reaches it: a pool of connections and one way to use them."""
 
+import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
 import psycopg
+from psycopg import sql
 from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
 
 logger = logging.getLogger(__name__)
@@ -15,6 +17,8 @@ type Connection = psycopg.AsyncConnection[Any]
 # connection while a host is waiting for an answer.
 _OPEN_TIMEOUT = 15.0
 _BORROW_TIMEOUT = 5.0
+# How long before a lost listening connection is tried again.
+_RELISTEN = 5.0
 
 
 class StoreUnavailable(Exception):
@@ -40,6 +44,7 @@ class Database:
 
     def __init__(self, name: str, conninfo: str) -> None:
         self._name = name
+        self._conninfo = conninfo
         self._pool: AsyncConnectionPool[Connection] = AsyncConnectionPool(
             conninfo,
             min_size=1,
@@ -89,3 +94,25 @@ class Database:
         # Leaving this block commits, or rolls back if `work` raised.
         async with self._pool.connection() as conn:
             return await work(conn)
+
+    async def notifications(self, channel: str) -> AsyncGenerator[None]:
+        """Yield once for every notification on the channel, for as long as it is asked.
+
+        Listening needs a connection that does nothing else, so this one is
+        held outside the pool. When it is lost it is opened again, and one
+        extra yield is made each time it opens: something may have been sent
+        while nobody was listening.
+        """
+        while True:
+            try:
+                async with await psycopg.AsyncConnection.connect(
+                    self._conninfo, autocommit=True
+                ) as conn:
+                    await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+                    logger.info("listening on %s: %s", channel, self._name)
+                    yield
+                    async for _ in conn.notifies():
+                        yield
+            except psycopg.Error as error:
+                logger.warning("the listening connection was lost: %s: %s", self._name, error)
+            await asyncio.sleep(_RELISTEN)

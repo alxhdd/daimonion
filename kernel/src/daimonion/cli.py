@@ -2,15 +2,19 @@
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import signal
 import sys
+import uuid
 
 import uvicorn
 from psycopg.errors import UndefinedTable
 
 from daimonion import console
 from daimonion.character import SheetTooLong, read_character, set_character
-from daimonion.service import running_app
+from daimonion.queue import ItemId, ItemNotRemovable, UnknownItem, remove_item
+from daimonion.service import running_app, running_worker
 from daimonion.settings import (
     NAMESPACES,
     MissingSetting,
@@ -28,6 +32,7 @@ from daimonion.store.setup import (
     SetupFailed,
 )
 from daimonion.store.transcripts import read_output_setting, set_output_setting
+from daimonion.supervisor import AlreadyRunning, Supervisor, only_one, parent_gone
 from daimonion.tokens import MachineHasToken, create_token, revoke_token
 
 
@@ -37,13 +42,20 @@ def main() -> None:
 
     commands.add_parser("setup", help="create or update the databases and logins")
 
-    serve = commands.add_parser("serve", help="start the kernel")
-    serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8787)
-    # The owner side has a port of its own and is offered to this server only.
-    # Inside a container that is 0.0.0.0, with the port published to 127.0.0.1.
-    serve.add_argument("--owner-host", default="127.0.0.1")
-    serve.add_argument("--owner-port", type=int, default=None)
+    # `serve` is the supervisor: it starts `faces` and `worker` as processes of
+    # their own and keeps them running. The other two can be run by hand.
+    for name, text in (
+        ("serve", "start the kernel: the faces and the worker, kept running"),
+        ("faces", "serve the agent side and the owner side alone (serve starts this)"),
+    ):
+        serve = commands.add_parser(name, help=text)
+        serve.add_argument("--host", default="127.0.0.1")
+        serve.add_argument("--port", type=int, default=8787)
+        # The owner side has a port of its own and is offered to this server only.
+        # Inside a container that is 0.0.0.0, with the port published to 127.0.0.1.
+        serve.add_argument("--owner-host", default="127.0.0.1")
+        serve.add_argument("--owner-port", type=int, default=None)
+    commands.add_parser("worker", help="run the queue's work alone (serve starts this)")
 
     token = commands.add_parser("token", help="make or revoke a machine's token")
     actions = token.add_subparsers(dest="action", required=True)
@@ -73,6 +85,14 @@ def main() -> None:
     transcript.add_argument("--from", dest="start", type=int, default=0)
     reading("output", "show one tool output").add_argument("call", help="a tool call's id")
 
+    queue = reading("queue", "list what is queued, running, failed and stuck")
+    queue.add_argument("item", nargs="?", help="an item's id, to show the tree it belongs to")
+    queue.add_argument(
+        "--remove",
+        action="store_true",
+        help="remove the item named: one that failed, was replaced, or was done after an error",
+    )
+
     output = commands.add_parser("tool-output", help="show or change what tool output is kept")
     setting = output.add_subparsers(dest="action", required=True)
     setting.add_parser("show", help="print the setting as it is now").add_argument(
@@ -88,8 +108,19 @@ def main() -> None:
         if arguments.command == "setup":
             _setup()
         elif arguments.command == "serve":
+            sys.exit(_supervise(arguments))
+        elif arguments.command == "faces":
             owner_port = arguments.owner_port or read_owner_port()
             asyncio.run(_serve(arguments.host, arguments.port, arguments.owner_host, owner_port))
+        elif arguments.command == "worker":
+            asyncio.run(_work())
+        elif arguments.command == "queue":
+            if arguments.remove:
+                _remove_item(arguments)
+            elif arguments.item:
+                _print(console.show_queue_tree(arguments.namespace, arguments.item))
+            else:
+                _print(console.show_queue(arguments.namespace))
         elif arguments.command == "projects":
             _print(console.show_projects(arguments.namespace))
         elif arguments.command == "sessions":
@@ -109,8 +140,11 @@ def main() -> None:
         else:
             _revoke_token(arguments.machine)
     except (
+        AlreadyRunning,
         DatabaseUnavailable,
         EmptyPassword,
+        ItemNotRemovable,
+        UnknownItem,
         MachineHasToken,
         MigrationFailed,
         MissingSetting,
@@ -156,6 +190,18 @@ def _tool_output(arguments: argparse.Namespace) -> None:
     print(f"Limit: {setting.limit} bytes.")
 
 
+def _remove_item(arguments: argparse.Namespace) -> None:
+    namespace = Namespace(arguments.namespace)
+    if namespace not in NAMESPACES:
+        sys.exit(f"daimonion: this instance has no namespace {namespace}")
+    try:
+        item = ItemId(uuid.UUID(arguments.item or ""))
+    except ValueError:
+        sys.exit("daimonion: --remove needs the id of one item")
+    removed = remove_item(read_admin(), namespace, item)
+    print(f"Removed item {removed.id} ({removed.kind}, {removed.state}).")
+
+
 def _show_character() -> None:
     sheet = read_character(read_admin())
     if sheet is None:
@@ -179,17 +225,77 @@ def _revoke_token(machine: str) -> None:
     print(f"The token for {machine} no longer works.")
 
 
-async def _serve(host: str, port: int, owner_host: str, owner_port: int) -> None:
+def _log() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+
+def _supervise(arguments: argparse.Namespace) -> int:
+    """The main process: start the faces and the worker, and keep them running."""
+    _log()
+    # Read here only to refuse a start that cannot work: a missing setting ends
+    # it with its name, before any process is started and started again.
+    read_settings()
+    python = [sys.executable, "-m", "daimonion"]
+    faces = [
+        *python,
+        "faces",
+        *("--host", arguments.host),
+        *("--port", str(arguments.port)),
+        *("--owner-host", arguments.owner_host),
+        *("--owner-port", str(arguments.owner_port or read_owner_port())),
+    ]
+    # One supervisor per agent port: a second `serve` for the same port is
+    # refused here, before it starts anything. Another instance on this
+    # machine, on ports of its own, is not in the way.
+    with only_one(f"port-{arguments.port}"):
+        return Supervisor({"faces": faces, "worker": [*python, "worker"]}).run()
+
+
+async def _serve(host: str, port: int, owner_host: str, owner_port: int) -> None:
+    """The faces process: the agent side and the owner side."""
+    _log()
     async with running_app(read_settings()) as running:
-        agent = uvicorn.Server(uvicorn.Config(running.agent, host=host, port=port, log_config=None))
-        if running.owner is None:
-            await agent.serve()
-            return
-        owner = uvicorn.Server(
-            uvicorn.Config(running.owner, host=owner_host, port=owner_port, log_config=None)
-        )
-        await serve_together(agent, owner)
+        servers = [
+            uvicorn.Server(uvicorn.Config(running.agent, host=host, port=port, log_config=None))
+        ]
+        if running.owner is not None:
+            servers.append(
+                uvicorn.Server(
+                    uvicorn.Config(running.owner, host=owner_host, port=owner_port, log_config=None)
+                )
+            )
+
+        async def leave_with_parent() -> None:
+            await parent_gone()
+            for server in servers:
+                server.should_exit = True
+
+        watching = asyncio.create_task(leave_with_parent())
+        try:
+            await serve_together(*servers)
+        finally:
+            watching.cancel()
+
+
+async def _work() -> None:
+    """The worker process: runs what is on every namespace's queue."""
+    _log()
+    async with running_worker(read_settings()) as worker:
+        loop = asyncio.get_running_loop()
+        for wanted in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(wanted, worker.stop)
+
+        async def leave_with_parent() -> None:
+            await parent_gone()
+            worker.stop()
+
+        watching = asyncio.create_task(leave_with_parent())
+        try:
+            await worker.run()
+        finally:
+            watching.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watching
 
 
 async def serve_together(*servers: uvicorn.Server) -> None:

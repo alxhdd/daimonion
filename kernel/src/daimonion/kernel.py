@@ -5,19 +5,19 @@ agents come in; the owner side (owner.py) is where the owner comes in. Either
 works out who is calling, then calls in here.
 """
 
-import asyncio
 import logging
 import uuid
-from collections.abc import Coroutine, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Any, Literal
+from datetime import UTC, datetime, time
+from typing import Literal
 
 from daimonion.character import CharacterSheet, CharacterSheets
 from daimonion.consolidation import Added, Distiller, NoteConsolidator, Verdict
 from daimonion.handover import Handovers, SessionSource
+from daimonion.queue import Job, Queue, Works
 from daimonion.reading import NoReader, RawEntry
-from daimonion.store.database import Database, StoreUnavailable, storable
+from daimonion.store.database import Connection, Database, StoreUnavailable, storable
 from daimonion.store.memory import Memory, MemoryKind, MemoryStore, Observation
 from daimonion.store.place import Origin, ProjectId, SessionId
 from daimonion.store.projects import (
@@ -33,8 +33,12 @@ logger = logging.getLogger(__name__)
 
 Scope = Literal["general", "project"]
 
-# How often the kernel makes its own removals. Ticket 60 moves this to the queue.
-_SWEEP_SECONDS = 24 * 60 * 60
+# The kinds of work the kernel puts on its queue.
+READ_TRANSCRIPT = "read_transcript"
+REFRESH_HANDOVERS = "refresh_handovers"
+SWEEP = "sweep"
+# When the kernel makes its own removals, every day, UTC.
+SWEEP_AT = time(3, 0)
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,7 @@ class Kernel:
         registry: ProjectRegistry,
         sheets: CharacterSheets,
         distiller: Distiller,
+        queues: Mapping[Namespace, Queue],
     ) -> None:
         self._registry = registry
         self._sheets = sheets
@@ -103,27 +108,37 @@ class Kernel:
             name: Handovers(database, self._stores[name]) for name, database in databases.items()
         }
         self._transcripts = {name: Transcripts(database) for name, database in databases.items()}
-        # Work nobody waits for. Kept here so that it is not thrown away
-        # half-done, and so that closing can wait for it.
-        self._background: set[asyncio.Task[Any]] = set()
-        self._timer: asyncio.Task[None] | None = None
+        # Work nobody waits for goes onto the namespace's queue. A face only
+        # adds to it; the worker process runs what `works` registers.
+        self._queues = queues
 
-    def start(self) -> None:
-        """Begin what the kernel does by itself: catching up on the inbox, and the daily sweep.
+    @property
+    def queues(self) -> Mapping[Namespace, Queue]:
+        return self._queues
 
-        A kernel updated with a newer reader picks up here what the older one
-        could not read.
+    def works(self) -> Works:
+        """The kinds of work this kernel puts on its queue, each with its handler.
+
+        Every handler is safe to repeat: an item can be run more than once.
         """
-        self._later(self._read_everything_waiting())
-        self._timer = asyncio.get_running_loop().create_task(self._sweep_daily())
+        works = Works()
+        works.register(READ_TRANSCRIPT, self._read_transcript)
+        works.register(REFRESH_HANDOVERS, self._refresh_handovers)
+        # One sweep at a time in a namespace, however many workers there are.
+        works.register(SWEEP, self._sweep, exclusive=True, daily=SWEEP_AT)
+        return works
 
-    async def close(self) -> None:
-        """Let the work in the background finish. Call before the databases are closed."""
-        if self._timer is not None:
-            self._timer.cancel()
-            await asyncio.gather(self._timer, return_exceptions=True)
-        if self._background:
-            await asyncio.gather(*self._background, return_exceptions=True)
+    async def catch_up(self) -> None:
+        """Add a reading for every session with entries still unread.
+
+        Called by a worker as it starts. A kernel updated with a newer reader
+        picks up here what the older one could not read.
+        """
+        for namespace, transcripts in self._transcripts.items():
+            for session in await transcripts.unread():
+                await self._queues[namespace].add(
+                    READ_TRANSCRIPT, {"session": str(session)}, key=str(session)
+                )
 
     async def place(
         self, caller: Caller, session: str | None = None, project: str | None = None
@@ -187,8 +202,13 @@ class Kernel:
             return Remembered(note, None, no_project)
         if any(isinstance(verdict, Added) for verdict in verdicts):
             # Memory changed, so some prepared handovers are stale. They are
-            # built again now, while nobody is waiting for one.
-            self._later(self._handovers[caller.namespace].refresh())
+            # built again by a worker, while nobody is waiting for one. Should
+            # this fail, nothing is lost: a stale handover is built again when
+            # it is next asked for.
+            try:
+                await self._queues[caller.namespace].add(REFRESH_HANDOVERS, key="all")
+            except StoreUnavailable:
+                logger.warning("the handovers of %s are not built ahead", caller.namespace)
         return Remembered(note, verdicts, no_project)
 
     async def recall(self, caller: Caller, question: str) -> list[Memory]:
@@ -224,66 +244,49 @@ class Kernel:
         """An adapter sent part of a session's store: put it in the inbox, then read it.
 
         A session the kernel has never heard of is added here. Storing what
-        arrived does not wait for reading it: the reading is started and left.
+        arrived does not wait for reading it: the reading is put on the queue
+        in the same transaction, so there is never one without the other.
         """
         session = await self._registry.announce(namespace, machine, delivery.report)
-        received = await self._transcripts[session.namespace].receive(
+        queue = self._queues[session.namespace]
+
+        async def read_later(conn: Connection) -> None:
+            # Keyed by the session: deliveries that arrive faster than they are
+            # read leave one reading waiting, not one each.
+            await queue.enqueue(
+                conn, READ_TRANSCRIPT, {"session": str(session.id)}, key=str(session.id)
+            )
+
+        return await self._transcripts[session.namespace].receive(
             session.id,
             session.project,
             Origin(delivery.report.host, machine),
             session.parent,
             delivery.entries,
+            also=read_later,
         )
-        self._later(self._read(session.namespace, session.id))
-        return received
 
-    async def sweep(self, now: datetime | None = None) -> int:
-        """Empty old raw entries and remove discarded output, in every namespace."""
-        touched = 0
-        for transcripts in self._transcripts.values():
-            touched += await transcripts.sweep(now or datetime.now(UTC))
-        return touched
+    # What the worker runs
 
-    async def _read(self, namespace: Namespace, session: SessionId) -> None:
+    async def _read_transcript(self, job: Job) -> None:
+        session = SessionId(uuid.UUID(job.item.payload["session"]))
         try:
-            await self._transcripts[namespace].read_waiting(session)
+            await self._transcripts[job.namespace].read_waiting(session)
         except NoReader as error:
-            # The entries stay in the inbox until a kernel that has one starts.
+            # Trying again would not help: the entries stay in the inbox until
+            # a kernel that has a reader starts, and catch_up finds them.
             logger.warning("session %s is not read: %s", session, error)
 
-    async def _read_everything_waiting(self) -> None:
-        for namespace, transcripts in self._transcripts.items():
-            for session in await transcripts.unread():
-                try:
-                    await self._read(namespace, session)
-                except StoreUnavailable:
-                    logger.warning("session %s could not be read just now", session)
+    async def _refresh_handovers(self, job: Job) -> None:
+        await self._handovers[job.namespace].refresh()
 
-    async def _sweep_daily(self) -> None:
-        while True:
-            try:
-                touched = await self.sweep()
-                if touched:
-                    logger.info("the sweep emptied or removed %s rows", touched)
-            except StoreUnavailable:
-                logger.warning("the sweep could not reach a database; it runs again tomorrow")
-            await asyncio.sleep(_SWEEP_SECONDS)
-
-    def _later(self, work: Coroutine[Any, Any, Any]) -> None:
-        """Start work that nobody waits for.
-
-        Ticket 60 replaces this with the queue, which also survives a restart.
-        Until then nothing may depend on this work being done: a handover that
-        was not built again here is built when it is next asked for.
-        """
-        task = asyncio.get_running_loop().create_task(work)
-        self._background.add(task)
-        task.add_done_callback(self._finished)
-
-    def _finished(self, task: asyncio.Task[Any]) -> None:
-        self._background.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            logger.warning("work in the background failed: %s", error)
+    async def _sweep(self, job: Job) -> None:
+        """The removals the kernel makes by itself, in the job's namespace."""
+        touched = await self._transcripts[job.namespace].sweep(datetime.now(UTC))
+        # The queue's own finished items, by the same rule of thirty days.
+        touched += await job.queue.sweep()
+        if touched:
+            logger.info("the sweep of %s emptied or removed %s rows", job.namespace, touched)
 
 
 def _uuid(text: str | None) -> uuid.UUID | None:

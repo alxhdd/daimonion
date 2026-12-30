@@ -2,7 +2,7 @@
 
 Written from the foot of spec/owner.hhhop.
 
-`daimonion projects`, `sessions`, `transcript` and `output` ask the owner side
+`daimonion projects`, `sessions`, `transcript`, `output` and `queue` ask the owner side
 over HTTP, with the owner key, and print what comes back in plain lines. They
 never open a database: the console has exactly the power the dashboard has.
 """
@@ -89,6 +89,61 @@ def show_transcript(namespace: str, session: str, start: int) -> list[str]:
 
 def show_output(namespace: str, call: str) -> list[str]:
     return [ask(f"{quote(namespace)}/outputs/{quote(call, safe='')}")["body"]]
+
+
+def show_queue(namespace: str) -> list[str]:
+    """What is queued, running, failed and stuck on the namespace's queue."""
+    answer = ask(f"{quote(namespace)}/queue")
+    lines: list[str] = []
+    for title, group in (
+        ("Stuck", "stuck"),
+        ("Running", "running"),
+        ("Queued", "queued"),
+        ("Failed", "failed"),
+        ("Finished, not cleanly", "unclean"),
+    ):
+        items = answer[group]
+        lines.append(f"{title}: {len(items) or 'none'}")
+        lines += ["  " + _item_line(item) for item in items]
+    return lines
+
+
+def show_queue_tree(namespace: str, item: str) -> list[str]:
+    """An item's tree: what added it and what it added, each a step further in."""
+    answer = ask(f"{quote(namespace)}/queue/{quote(item, safe='')}")
+    beneath: dict[str | None, list[dict[str, Any]]] = {}
+    for line in answer:
+        beneath.setdefault(line["parent"], []).append(line)
+    lines: list[str] = []
+
+    def show(line: dict[str, Any], depth: int) -> None:
+        lines.append("  " * depth + _item_line(line))
+        for child in beneath.get(line["id"], []):
+            show(child, depth + 1)
+
+    # The first line is the tree's first ancestor.
+    show(answer[0], 0)
+    return lines
+
+
+def _item_line(item: dict[str, Any]) -> str:
+    line = f"{item['id']}  {item['kind']}"
+    if item["key"]:
+        line += f" [{item['key']}]"
+    state = item["state"]
+    if state == "pending":
+        line += f"  due {item['run_at']}"
+    elif state == "running" and item["claimed_by"]:
+        line += f"  running on {item['claimed_by']}"
+    else:
+        line += f"  {state} {item['finished_at']}"
+    if item["attempts"] > 1 or (state == "pending" and item["attempts"]):
+        line += f", {_count(item['attempts'], 'attempt')}"
+    if item["stuck"]:
+        line += ", stuck"
+    if item["error"]:
+        line += f": {item['error']}"
+    return line
 
 
 def _session_line(session: dict[str, Any]) -> str:

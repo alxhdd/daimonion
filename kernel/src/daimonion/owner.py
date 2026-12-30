@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from daimonion.queue import ItemId, ItemLine, Queue, UnknownItem
 from daimonion.store.database import StoreUnavailable
 from daimonion.store.place import ProjectId, SessionId
 from daimonion.store.projects import ProjectRegistry, Session, UnknownProject, UnknownSession
@@ -52,14 +53,18 @@ class UnknownNamespace(Exception):
 
 
 class OwnerSide:
-    """What the owner can ask the kernel. In ticket 36 every answer is a reading."""
+    """What the owner can ask the kernel. So far every answer is a reading."""
 
     def __init__(
-        self, registry: ProjectRegistry, transcripts: Mapping[Namespace, Transcripts]
+        self,
+        registry: ProjectRegistry,
+        transcripts: Mapping[Namespace, Transcripts],
+        queues: Mapping[Namespace, Queue],
     ) -> None:
-        # `transcripts` are each opened with their namespace's owner login.
+        # `transcripts` and `queues` are each opened with their namespace's owner login.
         self._registry = registry
         self._transcripts = transcripts
+        self._queues = queues
 
     def _namespace(self, name: str) -> tuple[Namespace, Transcripts]:
         namespace = Namespace(name)
@@ -165,6 +170,23 @@ class OwnerSide:
         output = await transcripts.output(call)
         return {"call": str(output.call), "size": output.size, "body": output.body}
 
+    async def queue(self, namespace: str) -> Json:
+        """What the queue holds that is still to run, or did not run cleanly."""
+        name, _ = self._namespace(namespace)
+        listing = await self._queues[name].listing(LIST_LIMIT)
+        return {
+            "queued": [_item(line) for line in listing.queued],
+            "running": [_item(line) for line in listing.running],
+            "failed": [_item(line) for line in listing.failed],
+            "unclean": [_item(line) for line in listing.unclean],
+            "stuck": [_item(line) for line in listing.stuck],
+        }
+
+    async def queue_tree(self, namespace: str, item: ItemId) -> list[Json]:
+        """An item's whole tree, whatever state its items are in, parents before children."""
+        name, _ = self._namespace(namespace)
+        return [_item(line) for line in await self._queues[name].tree(item)]
+
 
 def _below(parent: Session, child: Session) -> str:
     """A child session as its parent's store names it."""
@@ -173,6 +195,23 @@ def _below(parent: Session, child: Session) -> str:
 
 def _time(moment: datetime | None) -> str | None:
     return None if moment is None else moment.isoformat()
+
+
+def _item(line: ItemLine) -> Json:
+    return {
+        "id": str(line.id),
+        "kind": line.kind,
+        "key": line.key,
+        "state": line.state,
+        "created_at": line.created_at.isoformat(),
+        "run_at": line.run_at.isoformat(),
+        "attempts": line.attempts,
+        "parent": None if line.parent is None else str(line.parent),
+        "claimed_by": line.claimed_by,
+        "finished_at": _time(line.finished_at),
+        "error": line.error,
+        "stuck": line.stuck,
+    }
 
 
 def _session_line(
@@ -233,7 +272,13 @@ def create_owner_app(side: OwnerSide, key: str) -> ASGIApp:
                 return JSONResponse(await ask(request))
             except OutputNotKept as error:
                 return JSONResponse({"error": str(error), "state": error.state}, 404)
-            except (UnknownNamespace, UnknownProject, UnknownSession, UnknownCall) as error:
+            except (
+                UnknownNamespace,
+                UnknownProject,
+                UnknownSession,
+                UnknownCall,
+                UnknownItem,
+            ) as error:
                 return _error(404, str(error))
             except _BadRequest as error:
                 return _error(400, str(error))
@@ -266,12 +311,22 @@ def create_owner_app(side: OwnerSide, key: str) -> ASGIApp:
             raise UnknownCall(CallId(uuid.UUID(int=0)))
         return await side.one_output(request.path_params["namespace"], CallId(id))
 
+    async def queue(request: Request) -> Any:
+        return await side.queue(request.path_params["namespace"])
+
+    async def queue_tree(request: Request) -> Any:
+        if (id := _uuid(request.path_params["item"])) is None:
+            raise UnknownItem(ItemId(uuid.UUID(int=0)))
+        return await side.queue_tree(request.path_params["namespace"], ItemId(id))
+
     app = Starlette(
         routes=[
             Route("/owner/{namespace}/projects", answering(projects)),
             Route("/owner/{namespace}/projects/{project}/sessions", answering(sessions)),
             Route("/owner/{namespace}/sessions/{session}/transcript", answering(transcript)),
             Route("/owner/{namespace}/outputs/{call}", answering(one_output)),
+            Route("/owner/{namespace}/queue", answering(queue)),
+            Route("/owner/{namespace}/queue/{item}", answering(queue_tree)),
         ]
     )
     return RequireOwnerKey(app, key)

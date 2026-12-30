@@ -7,6 +7,7 @@ can show that the two are closed to each other.
 import json
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,21 @@ class Sides:
                     return held
                 await anyio.sleep(0.02)
 
+    async def settled(self) -> None:
+        """Wait until the queue holds nothing due or running: all that was sent is read.
+
+        What is queued for later, such as tomorrow's sweep, is not waited for.
+        """
+        with anyio.fail_after(10):
+            while True:
+                held = await self.ask("queue")
+                now = datetime.now(UTC)
+                due = [i for i in held["queued"] if datetime.fromisoformat(i["run_at"]) <= now]
+                if not due and not held["running"]:
+                    assert held["failed"] == []
+                    return
+                await anyio.sleep(0.02)
+
 
 def session_lines() -> list[str]:
     return (RAW / "claude_code_session.jsonl").read_text().splitlines()
@@ -118,8 +134,8 @@ async def test_down_the_cascade_from_a_namespace_to_one_tool_output(
             )
         )
         outside = await sides.send(delivery("elsewhere", raw_entries(lines[:3])))
-        await sides.transcript(outside["session"], 1)
-        await sides.transcript(child["session"], 1)
+        # The readings run on the queue, several at once and in no promised order.
+        await sides.settled()
 
         # The namespace's projects, and beside them the sessions outside any repository.
         listed = await sides.ask("projects")
@@ -448,3 +464,33 @@ sys.path.insert(0, sys.argv[1])
 from daimonion_adapter.cli import main
 sys.exit(main(sys.argv[2:]))
 """
+
+
+async def test_the_console_lists_the_queue_and_an_items_tree(
+    settings: Settings, namespace: Namespace, fresh_token: Callable[[], tuple[str, str]]
+) -> None:
+    _, token = fresh_token()
+    async with running_both(settings) as (agent, owner):
+        sides = Sides(agent, owner, token, namespace)
+        await sides.send(delivery("abc", raw_entries(session_lines()[:3])))
+        await sides.settled()
+        # The reading is done and no longer listed. Tomorrow's sweep is waiting.
+        (sweep,) = (await sides.ask("queue"))["queued"]
+        assert (sweep["kind"], sweep["key"], sweep["stuck"]) == ("sweep", "daily", False)
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setenv("DAIMONION_OWNER_URL", owner)
+            patched.setenv("DAIMONION_OWNER_KEY", OWNER_KEY)
+            listed = await anyio.to_thread.run_sync(console.show_queue, namespace)
+            tree = await anyio.to_thread.run_sync(console.show_queue_tree, namespace, sweep["id"])
+            with pytest.raises(console.OwnerSideRefused, match="there is no item"):
+                await anyio.to_thread.run_sync(console.show_queue_tree, namespace, "nonsense")
+        assert listed == [
+            "Stuck: none",
+            "Running: none",
+            "Queued: 1",
+            f"  {sweep['id']}  sweep [daily]  due {sweep['run_at']}",
+            "Failed: none",
+            "Finished, not cleanly: none",
+        ]
+        assert tree == [f"{sweep['id']}  sweep [daily]  due {sweep['run_at']}"]

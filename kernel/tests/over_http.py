@@ -10,7 +10,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, Implementation, TextContent
 
-from daimonion.service import running_app
+from daimonion.service import running_app, running_worker
 from daimonion.settings import Settings
 
 
@@ -24,14 +24,23 @@ async def running_kernel(settings: Settings) -> AsyncGenerator[str]:
 @asynccontextmanager
 async def running_both(settings: Settings) -> AsyncGenerator[tuple[str, str]]:
     """A kernel serving both sides, each on a free port. Yields the agent side's
-    address and the owner side's."""
-    async with running_app(settings) as running:
+    address and the owner side's.
+
+    A worker runs beside the two servers, in this process, so that what the
+    faces put on the queue is run as it is in a real kernel. It is woken by
+    the queue's notifications; its own look is kept short for the tests.
+    """
+    async with (
+        running_app(settings) as running,
+        running_worker(settings, poll=0.2, stop_seconds=5) as worker,
+    ):
         assert running.owner is not None, "these tests need an owner key in the settings"
         servers = [
             uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
             for app in (running.agent, running.owner)
         ]
         async with anyio.create_task_group() as tasks:
+            tasks.start_soon(worker.run)
             for server in servers:
                 tasks.start_soon(server.serve)
             with anyio.fail_after(10):
@@ -42,6 +51,7 @@ async def running_both(settings: Settings) -> AsyncGenerator[tuple[str, str]]:
                 for server in servers
             )
             yield agent, owner
+            worker.stop()
             for server in servers:
                 server.should_exit = True
 
